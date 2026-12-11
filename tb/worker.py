@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import sys
+import threading
 import time
 import traceback
 import urllib.error
@@ -11,16 +13,34 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from tb.config import load_config, resolve_api_key, worker_config
+from tb.config import (
+    load_config,
+    resolve_api_key,
+    task_executor,
+    worker_concurrency,
+    worker_config,
+)
+from tb.dsh import ExecutionResult, execute_claude, execute_dsh, terminate_active
 from tb.paths import (
     DATA_DIR,
-    QUEUES,
+    TIERS,
     ensure_layout,
     worker_log_path,
     worker_pid_path,
     worker_state_path,
 )
-from tb.store import claim_next, fail_task, now_iso, pending_count
+from tb.store import (
+    TaskStateConflict,
+    claim_next,
+    fail_task,
+    find_task,
+    finish_task,
+    iter_tasks,
+    now_iso,
+    pending_count,
+    settle_submission,
+)
+from tb.task_policy import build_execution_prompt
 
 
 def _pid_alive(pid: int) -> bool:
@@ -31,6 +51,15 @@ def _pid_alive(pid: int) -> bool:
     except OSError:
         return False
     return True
+
+
+def _data_dir_for(tier: str | Path | None, data_dir: Path) -> Path:
+    """Accept the legacy tier argument without letting it choose a file path."""
+    if isinstance(tier, Path):
+        return tier
+    if isinstance(tier, str) and tier not in TIERS:
+        return Path(tier)
+    return Path(data_dir)
 
 
 def read_json(path: Path) -> dict[str, Any] | None:
@@ -49,10 +78,16 @@ def write_json(path: Path, data: dict[str, Any]) -> None:
     tmp.replace(path)
 
 
-def worker_status(queue: str, data_dir: Path = DATA_DIR) -> dict[str, Any]:
+def worker_status(tier: str | Path | None = None, data_dir: Path = DATA_DIR) -> dict[str, Any]:
+    """Return the one Worker's state.
+
+    A ``tier`` string is accepted for callers that still pass a model tier, but
+    it is ignored: high/mid/low never select a worker state file.
+    """
+    data_dir = _data_dir_for(tier, data_dir)
     ensure_layout(data_dir)
-    pid_path = worker_pid_path(queue, data_dir)
-    state = read_json(worker_state_path(queue, data_dir)) or {}
+    pid_path = worker_pid_path(data_dir)
+    state = read_json(worker_state_path(data_dir)) or {}
     pid = None
     if pid_path.exists():
         try:
@@ -60,57 +95,79 @@ def worker_status(queue: str, data_dir: Path = DATA_DIR) -> dict[str, Any]:
         except ValueError:
             pid = None
     running = bool(pid and _pid_alive(pid))
-    if pid and not running:
-        running = False
-    state.update({"queue": queue, "pid": pid if running else pid, "running": running})
+    state.update({"pid": pid if running else None, "running": running})
     if not running:
         state.setdefault("current_task", None)
+        state.setdefault("current_title", None)
+        state.setdefault("tier", None)
     return state
 
 
 def all_worker_statuses(data_dir: Path = DATA_DIR) -> dict[str, dict[str, Any]]:
-    return {queue: worker_status(queue, data_dir) for queue in QUEUES}
+    """Compatibility view: one process serves every model tier.
+
+    The runtime state is identical for all tiers; only the task's own tier
+    chooses the model.
+    """
+    data_dir = Path(data_dir)
+    status = worker_status(data_dir=data_dir)
+    return {tier: dict(status) for tier in TIERS}
 
 
-def stop_worker(queue: str, data_dir: Path = DATA_DIR, timeout: float = 8.0) -> bool:
-    status = worker_status(queue, data_dir)
+def stop_worker(
+    tier: str | Path | None = None,
+    data_dir: Path = DATA_DIR,
+    timeout: float = 8.0,
+) -> bool:
+    data_dir = _data_dir_for(tier, data_dir)
+    status = worker_status(data_dir=data_dir)
     pid = status.get("pid")
     if not status.get("running") or not pid:
-        _cleanup_pid(queue, data_dir)
+        _cleanup_pid(data_dir)
         return False
     os.kill(int(pid), signal.SIGTERM)
     deadline = time.time() + timeout
     while time.time() < deadline:
         if not _pid_alive(int(pid)):
-            _cleanup_pid(queue, data_dir)
+            _cleanup_pid(data_dir)
             return True
         time.sleep(0.1)
     os.kill(int(pid), signal.SIGKILL)
-    _cleanup_pid(queue, data_dir)
+    _cleanup_pid(data_dir)
     return True
 
 
-def _cleanup_pid(queue: str, data_dir: Path) -> None:
-    pid_path = worker_pid_path(queue, data_dir)
+def _cleanup_pid(data_dir: Path) -> None:
+    pid_path = worker_pid_path(data_dir)
     if pid_path.exists():
         pid_path.unlink()
-    state_path = worker_state_path(queue, data_dir)
-    state = read_json(state_path) or {"queue": queue}
-    state["running"] = False
-    state["pid"] = None
-    state["current_task"] = None
-    state["stopped_at"] = now_iso()
+    state_path = worker_state_path(data_dir)
+    state = read_json(state_path) or {}
+    state.update(
+        {
+            "running": False,
+            "pid": None,
+            "current_task": None,
+            "current_title": None,
+            "tier": None,
+            "stopped_at": now_iso(),
+        }
+    )
     write_json(state_path, state)
 
 
-def start_worker(queue: str, data_dir: Path = DATA_DIR) -> dict[str, Any]:
-    if queue not in QUEUES:
-        raise ValueError(f"unknown queue: {queue}")
-    status = worker_status(queue, data_dir)
+def start_worker(tier: str | Path | None = None, data_dir: Path = DATA_DIR) -> dict[str, Any]:
+    """Start the single Worker process.
+
+    The optional tier argument is a legacy no-op; it never starts a per-tier
+    process or writes a per-tier file.
+    """
+    data_dir = _data_dir_for(tier, data_dir)
+    status = worker_status(data_dir=data_dir)
     if status.get("running"):
         return status
     ensure_layout(data_dir)
-    log_path = worker_log_path(queue, data_dir)
+    log_path = worker_log_path(data_dir)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     python = sys.executable
     package_root = str(Path(__file__).resolve().parents[1])
@@ -120,7 +177,7 @@ def start_worker(queue: str, data_dir: Path = DATA_DIR) -> dict[str, Any]:
     import subprocess
     log_fp = open(log_path, "a", encoding="utf-8")
     proc = subprocess.Popen(
-        [python, "-m", "tb", "worker", "run", queue],
+        [python, "-m", "tb.worker"],
         stdout=log_fp,
         stderr=log_fp,
         env=env,
@@ -130,83 +187,211 @@ def start_worker(queue: str, data_dir: Path = DATA_DIR) -> dict[str, Any]:
     log_fp.close()
     for _ in range(20):
         time.sleep(0.05)
-        status = worker_status(queue, data_dir)
+        status = worker_status(data_dir=data_dir)
         if status.get("running"):
             return status
-    return {"queue": queue, "pid": proc.pid, "running": _pid_alive(proc.pid), "starting": True}
+    return {"pid": proc.pid, "running": _pid_alive(proc.pid), "starting": True}
 
 
-def append_log(queue: str, message: str, data_dir: Path = DATA_DIR) -> None:
-    path = worker_log_path(queue, data_dir)
+_LOG_LOCK = threading.Lock()
+
+
+def append_log(message: str, data_dir: Path = DATA_DIR) -> None:
+    path = worker_log_path(data_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(f"{now_iso()} {message}\n")
+    with _LOG_LOCK:
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(f"{now_iso()} {message}\n")
 
 
 class StopRequested(Exception):
     pass
 
 
-def run_worker_loop(queue: str, data_dir: Path | None = None) -> int:
-    data_dir = data_dir or Path(os.environ.get("TB_DATA_DIR") or DATA_DIR)
+def run_worker_loop(data_dir: Path | None = None) -> int:
+    """Drain the single pending queue in arrival order with one process.
+
+    Up to ``worker_concurrency`` tasks execute concurrently in worker threads.
+    The claimed task's ``tier`` only chooses which model configuration runs it.
+    """
+    data_dir = Path(data_dir or Path(os.environ.get("TB_DATA_DIR", DATA_DIR)))
     ensure_layout(data_dir)
     stop = {"flag": False}
+    wake_event = threading.Event()
+    state_lock = threading.Lock()
+    active: dict[str, dict[str, Any]] = {}
+    threads: set[threading.Thread] = set()
 
     def _handle(signum: int, _frame: object) -> None:
         stop["flag"] = True
+        terminate_active()
+        wake_event.set()
 
     signal.signal(signal.SIGTERM, _handle)
     signal.signal(signal.SIGINT, _handle)
 
-    pid_path = worker_pid_path(queue, data_dir)
+    pid_path = worker_pid_path(data_dir)
     pid_path.write_text(str(os.getpid()), encoding="utf-8")
-    cfg = load_config()
-    wcfg = worker_config(cfg, queue)
-    worker_name = f"{queue}-{os.getpid()}"
+    cfg = load_config(data_dir / "config.yaml")
+    worker_name = f"worker-{os.getpid()}"
+    limit = worker_concurrency(cfg)
     idle_timeout = int(cfg.get("idle_timeout_seconds") or 120)
     poll_interval = float(cfg.get("poll_interval_seconds") or 2)
     idle_since = time.time()
+    idle_since_iso = now_iso()
 
-    def write_state(**extra: Any) -> None:
+    def write_state_locked() -> None:
+        items = list(active.values())
+        first = items[0] if items else None
         payload = {
-            "queue": queue,
             "pid": os.getpid(),
             "running": True,
             "worker": worker_name,
-            "model": wcfg.get("model") or "",
-            "provider": wcfg.get("provider") or "stub",
+            "current_task": first["id"] if first else None,
+            "current_title": first["title"] if first else None,
+            "current_tasks": [dict(item) for item in items],
+            "tier": first["tier"] if first else None,
+            "model": first["model"] if first else "",
+            "provider": first["provider"] if first else "stub",
+            "concurrency": limit,
             "heartbeat_at": now_iso(),
-            "idle_since": None if extra.get("current_task") else idle_since and now_iso(),
+            "idle_since": None if items else idle_since_iso,
         }
-        payload.update(extra)
-        write_json(worker_state_path(queue, data_dir), payload)
+        write_json(worker_state_path(data_dir), payload)
 
-    write_state(current_task=None)
-    append_log(queue, f"worker started pid={os.getpid()} provider={wcfg.get('provider')}", data_dir)
+    def write_state() -> None:
+        with state_lock:
+            write_state_locked()
+
+    def _run_one(task: dict[str, Any]) -> None:
+        nonlocal idle_since, idle_since_iso
+        task_id = str(task["id"])
+        tier = str(task["tier"])
+        try:
+            cfg = load_config(data_dir / "config.yaml")
+            task_cfg = resolve_task_config(task, cfg)
+            executor = str(task_cfg.get("executor") or "dsh")
+            with state_lock:
+                if task_id in active:
+                    active[task_id].update(
+                        {
+                            "model": task_cfg.get("resolved_model") or task_cfg.get("model") or "",
+                            "provider": task_cfg.get("provider") or "stub",
+                        }
+                    )
+                    write_state_locked()
+            route_note = f" model={task_cfg.get('resolved_model') or task_cfg.get('model') or '-'}"
+            append_log(
+                f"claimed {task_id} {task.get('title')} executor={executor} tier={tier}{route_note}",
+                data_dir,
+            )
+            result, precomputed_error, accept_retries = _execute_with_accept_retry(task, task_cfg, data_dir)
+            status = _finish_execution(
+                task,
+                result,
+                data_dir,
+                precomputed_error=precomputed_error,
+                accept_retries=accept_retries,
+            )
+            append_log(
+                f"{status} {task_id} executor={result.executor} tool_calls={result.tool_calls}"
+                + (f" accept_retries={accept_retries}" if accept_retries else ""),
+                data_dir,
+            )
+        except TaskStateConflict as exc:
+            append_log(f"ignored late result {task_id}: {exc}", data_dir)
+        except Exception as exc:  # noqa: BLE001
+            try:
+                fail_task(
+                    task_id,
+                    f"{type(exc).__name__}: {exc}",
+                    data_dir,
+                    attempt_id=task.get("attempt_id"),
+                )
+                append_log(f"failed {task_id}: {exc}\n{traceback.format_exc()}", data_dir)
+            except FileNotFoundError:
+                # Pipeline deletion intentionally removes task records while
+                # an executor may still be returning its final result.
+                append_log(f"ignored result for deleted task {task_id}", data_dir)
+            except TaskStateConflict as conflict:
+                append_log(f"ignored late failure {task_id}: {conflict}", data_dir)
+        try:
+            from tb.pipeline import on_task_settled
+
+            on_task_settled(task_id, data_dir)
+        except Exception as exc:  # noqa: BLE001
+            append_log(f"pipeline settle failed {task_id}: {exc}", data_dir)
+        finally:
+            with state_lock:
+                active.pop(task_id, None)
+                if not active:
+                    idle_since = time.time()
+                    idle_since_iso = now_iso()
+                write_state_locked()
+            wake_event.set()
+
+    write_state()
+    append_log(f"worker started pid={os.getpid()} concurrency={limit}", data_dir)
     try:
         while not stop["flag"]:
-            write_state(current_task=None)
-            task = claim_next(queue, worker_name, data_dir)
-            if task is None:
-                if time.time() - idle_since >= idle_timeout:
-                    append_log(queue, f"idle for {idle_timeout}s, exiting", data_dir)
-                    break
-                time.sleep(poll_interval)
-                continue
-            idle_since = time.time()
-            write_state(current_task=task["id"], current_title=task.get("title"))
-            append_log(queue, f"claimed {task['id']} {task.get('title')}", data_dir)
             try:
-                result = execute_task(task, wcfg)
-                from tb.store import finish_task
-
-                finish_task(task["id"], result, data_dir)
-                append_log(queue, f"done {task['id']}", data_dir)
+                cfg = load_config(data_dir / "config.yaml")
+                limit = worker_concurrency(cfg)
+                idle_timeout = int(cfg.get("idle_timeout_seconds") or 120)
+                poll_interval = float(cfg.get("poll_interval_seconds") or 2)
             except Exception as exc:  # noqa: BLE001
-                fail_task(task["id"], f"{type(exc).__name__}: {exc}", data_dir)
-                append_log(queue, f"failed {task['id']}: {exc}\n{traceback.format_exc()}", data_dir)
-            idle_since = time.time()
+                append_log(f"config reload failed: {exc}", data_dir)
+
+            threads = {t for t in threads if t.is_alive()}
+
+            while not stop["flag"]:
+                with state_lock:
+                    has_slot = len(active) < limit
+                if not has_slot:
+                    break
+                # One queue: the oldest pending task wins, regardless of tier.
+                task = claim_next(None, worker_name, data_dir)
+                if task is None:
+                    break
+                task_id = str(task["id"])
+                with state_lock:
+                    active[task_id] = {
+                        "id": task_id,
+                        "title": task.get("title"),
+                        "tier": str(task["tier"]),
+                        "model": "",
+                        "provider": "stub",
+                    }
+                    idle_since = time.time()
+                    write_state_locked()
+                thread = threading.Thread(
+                    target=_run_one,
+                    args=(task,),
+                    name=f"tb-task-{task_id}",
+                    daemon=True,
+                )
+                threads.add(thread)
+                thread.start()
+
+            with state_lock:
+                active_count = len(active)
+                if active_count > 0:
+                    idle_since = time.time()
+                write_state_locked()
+
+            if active_count == 0:
+                # A parked task does not occupy this slot; idle workers also
+                # drive its deadline and can still claim any other ready work.
+                if (time.time() - idle_since >= idle_timeout
+                        and next(iter_tasks(data_dir, status="needs_input"), None) is None):
+                    append_log(f"idle for {idle_timeout}s, exiting", data_dir)
+                    break
+
+            wake_event.wait(timeout=poll_interval)
+            wake_event.clear()
     finally:
+        for thread in list(threads):
+            thread.join(timeout=15.0)
         if pid_path.exists():
             try:
                 if pid_path.read_text(encoding="utf-8").strip() == str(os.getpid()):
@@ -214,36 +399,337 @@ def run_worker_loop(queue: str, data_dir: Path | None = None) -> int:
             except OSError:
                 pass
         write_json(
-            worker_state_path(queue, data_dir),
+            worker_state_path(data_dir),
             {
-                "queue": queue,
                 "pid": None,
                 "running": False,
                 "worker": worker_name,
                 "current_task": None,
+                "current_title": None,
+                "current_tasks": [],
+                "tier": None,
+                "concurrency": limit,
                 "stopped_at": now_iso(),
             },
         )
-        append_log(queue, "worker stopped", data_dir)
+        append_log("worker stopped", data_dir)
     return 0
 
 
-def execute_task(task: dict[str, Any], wcfg: dict[str, Any]) -> str:
+_NEXT_TIER = {"high": "mid", "mid": "low"}
+_CAPACITY_MARKERS = (
+    "subscription sharing usage limit",
+    "usage limit",
+    "rate limit",
+    "api error (429)",
+    "api error: 429",
+    "http 429",
+    "insufficient_quota",
+    "quota exceeded",
+    "resource_exhausted",
+    "too many requests",
+    "quota reached",
+    "individual quota",
+    "quota exhausted",
+    "out of quota",
+    "exceeded your",
+)
+_TRANSIENT_MARKERS = (
+    "api error: 5",
+    "api error (500)",
+    "api error (502)",
+    "api error (503)",
+    "api error (504)",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "服务暂时不可用",
+    "service unavailable",
+    "bad gateway",
+    "gateway timeout",
+    "inference gateway",
+    "overloaded",
+    "eligibility check failed",
+    "connection refused",
+    "connection reset",
+    ": eof",
+    "unexpected eof",
+)
+
+
+def _service_unavailable(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return any(marker in text for marker in _TRANSIENT_MARKERS)
+
+
+def resolve_task_config(task: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+    """Resolve the execution route for one task from its requested executor."""
+    tier = str(task["tier"])
+    explicit = task.get("executor")
+    return worker_config(config, tier, task_executor(explicit))
+
+
+def _capacity_limited(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return any(marker in text for marker in _CAPACITY_MARKERS)
+
+
+def _route(wcfg: dict[str, Any]) -> tuple[str, str]:
+    provider = str(wcfg.get("provider") or "").strip().lower()
+    if provider == "claude_cli":
+        return ("claude_cli", str(wcfg.get("model") or "").strip())
+    return (str(wcfg.get("dsh_provider") or "").strip(), str(wcfg.get("model") or "").strip())
+
+
+def _fallback_worker(tier: str, current: dict[str, Any], data_dir: Path) -> dict[str, Any] | None:
+    """Use the next configured DSH tier when the current subscription is exhausted."""
+    if not (Path(data_dir) / "config.yaml").is_file():
+        return None
+    config = load_config(Path(data_dir) / "config.yaml")
+    seen = {_route(current)}
+    while True:
+        tier = _NEXT_TIER.get(tier)
+        if not tier:
+            return None
+        alt = worker_config(config, tier)
+        if str(alt.get("provider") or "").strip().lower() != "dsh":
+            continue
+        route = _route(alt)
+        if not route[0] or route in seen:
+            seen.add(route)
+            continue
+        return alt
+
+
+_UNCHECKED = object()
+
+
+def _accept_retry_limit(task: dict[str, Any], data_dir: Path) -> int:
+    raw = task.get("accept_retry_limit")
+    if raw is None:
+        cfg = load_config(Path(data_dir) / "config.yaml")
+        raw = cfg.get("accept_retry_limit", 1)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(value, 3))
+
+
+def _preview_acceptance_error(task: dict[str, Any], result_text: str, data_dir: Path) -> str | None:
+    if task.get("pipeline_id"):
+        from tb.pipeline import preview_step_acceptance
+
+        return preview_step_acceptance(task, result_text, data_dir)
+    if isinstance(task.get("plan"), dict):
+        from tb.brain import preview_plan_acceptance
+
+        return preview_plan_acceptance(task, result_text)
+    if task.get("accept"):
+        from tb.pipeline import check_accept
+
+        return check_accept(task["accept"], result_text, default_cwd=task.get("workspace"))
+    return None
+
+
+def _readonly_violation(before: dict[str, list[int]] | None, workspace: Any) -> str | None:
+    if before is None or not workspace:
+        return None
+    from tb.changes import diff as diff_changes, snapshot as snapshot_changes
+
+    delta = diff_changes(before, snapshot_changes(workspace))
+    touched: list[str] = []
+    for key in ("added", "modified", "deleted"):
+        touched.extend(delta.get(key) or [])
+    if not touched:
+        return None
+    preview = ", ".join(touched[:10])
+    more = f" 等共 {len(touched)} 处" if len(touched) > 10 else ""
+    return f"只读任务违反约束，修改了工作区文件: {preview}{more}"
+
+
+def _execute_with_accept_retry(
+    task: dict[str, Any],
+    task_cfg: dict[str, Any],
+    data_dir: Path,
+) -> tuple[ExecutionResult, Any, int]:
+    """Run one task and retry with exact acceptance error feedback when rejected."""
+    readonly_before: dict[str, list[int]] | None = None
+    if task.get("readonly") and task.get("workspace"):
+        from tb.changes import snapshot as snapshot_changes
+
+        readonly_before = snapshot_changes(task["workspace"])
+    result = execute_task(task, task_cfg, data_dir)
+    readonly_error = _readonly_violation(readonly_before, task.get("workspace"))
+    if readonly_error is not None:
+        return result, readonly_error, 0
+    if result.input_request is not None:
+        return result, _UNCHECKED, 0
+    if task.get("input_enabled"):
+        from tb.step_input import from_final
+
+        if from_final(result.text) is not None:
+            return result, _UNCHECKED, 0
+    limit = _accept_retry_limit(task, data_dir)
+    if limit <= 0:
+        return result, _UNCHECKED, 0
+
+    retries = 0
+    error = _preview_acceptance_error(task, result.text, data_dir)
+    while error is not None and retries < limit:
+        current = find_task(str(task["id"]), data_dir)
+        if (
+            current is None
+            or current.get("status") != "running"
+            or current.get("attempt_id") != task.get("attempt_id")
+        ):
+            raise TaskStateConflict(f"task {task['id']} is no longer active; accept retry aborted")
+        retries += 1
+        prev = task.get("retry_feedback")
+        attempt = int(prev.get("attempt") or 0) + 1 if isinstance(prev, dict) else 1
+        task["retry_feedback"] = {
+            "attempt": attempt,
+            "previous_status": "rejected",
+            "reason": str(error).strip()[-1200:],
+            "recorded_at": now_iso(),
+        }
+        append_log(
+            f"accept retry {retries}/{limit} for {task['id']}: {error.splitlines()[0][:200]}",
+            data_dir,
+        )
+        result = execute_task(task, task_cfg, data_dir)
+        readonly_error = _readonly_violation(readonly_before, task.get("workspace"))
+        if readonly_error is not None:
+            return result, readonly_error, retries
+        if result.input_request is not None:
+            return result, _UNCHECKED, retries
+        if task.get("input_enabled"):
+            from tb.step_input import from_final
+
+            if from_final(result.text) is not None:
+                return result, _UNCHECKED, retries
+        error = _preview_acceptance_error(task, result.text, data_dir)
+    return result, error, retries
+
+
+def _finish_execution(
+    task: dict[str, Any],
+    result: ExecutionResult,
+    data_dir: Path,
+    *,
+    precomputed_error: Any = _UNCHECKED,
+    accept_retries: int = 0,
+) -> str:
+    metadata = result.metadata()
+    if accept_retries > 0:
+        metadata["accept_retries"] = accept_retries
+    if result.input_request is not None or task.get("input_enabled"):
+        from tb.step_input import from_final, park
+
+        request = result.input_request if result.input_request is not None else from_final(result.text)
+        if request is not None:
+            return park(task, request, metadata, data_dir)
+    # Pipeline settlement already runs the step's acceptance and maintains its
+    # rejected-step state. Run standalone acceptance before marking its task done.
+    if (task.get("accept") or task.get("readonly")) and not task.get("pipeline_id"):
+        if precomputed_error is _UNCHECKED:
+            if task.get("accept"):
+                from tb.pipeline import check_accept
+
+                error = check_accept(task["accept"], result.text, default_cwd=task.get("workspace"))
+            else:
+                error = None
+        else:
+            error = precomputed_error
+        settled = settle_submission(
+            task["id"], None, result.text, error, data_dir,
+            attempt_id=task["attempt_id"], execution=metadata,
+        )
+    elif task.get("pipeline_id") and precomputed_error is None:
+        # Acceptance already passed during worker pre-check; record verdict so
+        # on_task_settled does not re-run the command while still checking
+        # deliverables, changes, scope, and pipeline gate.
+        settled = settle_submission(
+            task["id"], None, result.text, None, data_dir,
+            attempt_id=task["attempt_id"], execution=metadata,
+        )
+    else:
+        settled = finish_task(
+            task["id"], result.text, data_dir,
+            attempt_id=task["attempt_id"], execution=metadata,
+        )
+    return settled["status"]
+
+
+def execute_task(task: dict[str, Any], wcfg: dict[str, Any], data_dir: Path = DATA_DIR) -> ExecutionResult:
+    tier = str(task["tier"])
+    first_route = _route(wcfg)
+    seen = {first_route}
+    current = wcfg
+    pending: list[dict[str, Any]] = []
+    while True:
+        try:
+            result = _execute_configured(task, current, data_dir)
+        except Exception as exc:
+            provider = str(current.get("provider") or "").strip().lower()
+            text = str(exc).lower()
+            capacity_limited = _capacity_limited(exc)
+            # A region-blocked API cannot run the task, but an arbitrary 400
+            # (e.g. invalid request parameters) is not a fallback signal.
+            region_blocked = "user location is not supported for the api use" in text
+            if not (region_blocked or capacity_limited or _service_unavailable(exc)):
+                raise
+
+            if provider == "dsh":
+                # Exhaust configured lower DSH tiers before giving up.
+                candidate = current
+                next_tier = str(current.get("tier") or tier)
+                while (candidate := _fallback_worker(next_tier, candidate, data_dir)) is not None:
+                    next_tier = str(candidate["tier"])
+                    if _route(candidate) not in seen:
+                        pending.insert(0, candidate)
+                        break
+
+            while pending:
+                alt = pending.pop(0)
+                route = _route(alt)
+                if route in seen:
+                    continue
+                reason = "region" if region_blocked else "quota" if capacity_limited else "service"
+                append_log(f"{reason} fallback {'/'.join(_route(current))} -> {'/'.join(route)}", data_dir)
+                seen.add(route)
+                current = alt
+                break
+            else:
+                raise
+        else:
+            if _route(current) != first_route:
+                result.fallback_from = "/".join(first_route)
+                result.fallback_to = "/".join(_route(current))
+            return result
+
+
+def _execute_configured(task: dict[str, Any], wcfg: dict[str, Any], data_dir: Path = DATA_DIR) -> ExecutionResult:
+    tier = str(task["tier"])
     provider = str(wcfg.get("provider") or "stub").strip().lower()
     model = str(wcfg.get("model") or "").strip()
-    prompt = (
-        f"You are a {task['queue']}-level worker.\n"
-        f"Task: {task['title']}\n\n{task['prompt']}\n"
-    )
+    prompt = build_execution_prompt(task)
     if provider in {"stub", "dry-run", "dryrun", ""}:
-        return (
-            f"[stub:{task['queue']}] model={model or 'unset'}\n"
-            f"title: {task['title']}\n"
-            "LLM is not connected yet. Configure workers.<queue>.provider/model/base_url "
-            "with `tb config set`.\n"
+        return ExecutionResult(
+            text=(
+                f"[stub:{tier}] model={model or 'unset'}\n"
+                f"title: {task['title']}\n"
+                "LLM is not connected yet. Run `tb setup` to select a DSH Agent profile.\n"
+            ),
+            executor="stub",
         )
     if provider in {"openai", "openai_compatible", "openai-compatible"}:
-        return _call_openai_compatible(prompt, wcfg, model)
+        return ExecutionResult(text=_call_openai_compatible(prompt, wcfg, model), executor="openai")
+    if provider in {"dsh", "deepseek-harness", "agent"}:
+        return execute_dsh(task, wcfg, data_dir)
+    if provider == "claude_cli":
+        return execute_claude(task, wcfg, data_dir)
     raise ValueError(f"unsupported provider: {provider}")
 
 
@@ -256,7 +742,7 @@ def _call_openai_compatible(prompt: str, wcfg: dict[str, Any], model: str) -> st
     api_key = resolve_api_key(wcfg)
     if not api_key:
         raise ValueError(
-            f"API key not found: set {wcfg.get('api_key_env')} or run tb setup"
+            f"API key not found: set {wcfg.get('api_key_env')} for the legacy executor, or run tb setup to switch to DSH"
         )
     url = base_url + "/chat/completions"
     body = json.dumps(
@@ -291,60 +777,28 @@ def _call_openai_compatible(prompt: str, wcfg: dict[str, Any], model: str) -> st
     return str(content)
 
 
-def test_queue(queue: str, data_dir: Path = DATA_DIR, timeout: float = 15.0) -> dict[str, Any]:
-    """Check API connectivity/auth for a queue via GET {base_url}/models."""
-    cfg = load_config()
-    wcfg = worker_config(cfg, queue)
-    provider = str(wcfg.get("provider") or "stub")
-    if provider in {"stub", "dry-run", "dryrun", ""}:
-        return {"ok": False, "detail": "provider 还是 stub，未接入真实模型"}
-    api_key = resolve_api_key(wcfg, data_dir)
-    if not api_key:
-        return {"ok": False, "detail": f"API key 未设置（{wcfg.get('api_key_env')}）"}
-    base_url = str(wcfg.get("base_url") or "").rstrip("/")
-    if not base_url:
-        return {"ok": False, "detail": "base_url 未设置"}
-    model = str(wcfg.get("model") or "")
-    start = time.time()
-    try:
-        req = urllib.request.Request(
-            base_url + "/models",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Accept": "application/json",
-                "User-Agent": "tb",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        hint = "key 无效或权限不足" if exc.code in (401, 403) else "接口报错"
-        return {"ok": False, "detail": f"HTTP {exc.code}（{hint}）"}
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "detail": f"连接失败：{exc}"}
-    latency_ms = int((time.time() - start) * 1000)
-    items = payload.get("data") if isinstance(payload, dict) else payload
-    names = [
-        str(item.get("id") or item.get("name"))
-        for item in items or []
-        if isinstance(item, dict) and (item.get("id") or item.get("name"))
-    ]
-    return {
-        "ok": True,
-        "latency_ms": latency_ms,
-        "model": model,
-        "model_found": (model in names) if model else None,
-        "models_count": len(names),
-    }
+def maybe_autostart(tier: str | Path | None = None, data_dir: Path = DATA_DIR) -> dict[str, Any] | None:
+    """Start the single Worker when ordinary pending tasks exist.
 
-
-def maybe_autostart(queue: str, data_dir: Path = DATA_DIR) -> dict[str, Any] | None:
-    cfg = load_config()
+    ``tier`` is a legacy no-op: one Worker drains every tier and the claimed
+    task's own tier chooses the model.
+    """
+    data_dir = _data_dir_for(tier, data_dir)
+    cfg = load_config(Path(data_dir) / "config.yaml")
     if not cfg.get("auto_start_workers", True):
         return None
-    if pending_count(queue, data_dir) <= 0:
+    waiting = sum(
+        pending_count(name, data_dir, include_manual=False)
+        for name in TIERS
+    )
+    if waiting <= 0:
         return None
-    status = worker_status(queue, data_dir)
-    if status.get("running"):
+    if worker_status(data_dir=data_dir).get("running"):
         return None
-    return start_worker(queue, data_dir)
+    return start_worker(data_dir=data_dir)
+
+
+if __name__ == "__main__":
+    # `start_worker` launches this module directly so the Worker does not need
+    # the CLI (and its unrelated command imports) to be loadable.
+    raise SystemExit(run_worker_loop())
