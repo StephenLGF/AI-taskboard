@@ -1,0 +1,139 @@
+{
+  "version": 2,
+  "principle": "DESIGN.md 与现有 handoff/store/worker/pipeline 是唯一核心；插件只管理真实状态，不另造调度。",
+  "files": {
+    "host": [
+      "tb/plugin_api.py",
+      "tb/review.py",
+      "tb/pipeline.py",
+      "tb/cli.py",
+      "dsh-plugin/index.js",
+      "dsh-plugin/package.json",
+      "dsh-plugin/cordis.patch.yml",
+      "dsh-plugin/README.md",
+      "tests/test_plugin_api.py",
+      "orchestration/plugin-host.md"
+    ],
+    "client": [
+      "dsh-plugin/client.js",
+      "orchestration/plugin-client.md"
+    ],
+    "integration": [
+      "dsh-plugin/**",
+      "tb/plugin_api.py",
+      "tb/review.py",
+      "tb/pipeline.py",
+      "tb/cli.py",
+      "tests/test_plugin_api.py",
+      "tests/test_plugin_integration.py",
+      "README.md",
+      "orchestration/plugin-integration.md"
+    ]
+  },
+  "http": {
+    "path": "/api/tb-console",
+    "success": {
+      "ok": true,
+      "data": {}
+    },
+    "error": {
+      "ok": false,
+      "error": {
+        "code": "STRING",
+        "message": "STRING"
+      }
+    },
+    "get": {
+      "overview": "?action=overview → data={worker,tiers,config,workspaces,tasks,pipelines,plans,counts}；counts={task_status,by_tier} 覆盖全部队列状态（含 needs_input/input_blocked）；config.claude_cli 包含三档 Claude 配置，workspaces 提供近期及本机发现的候选仓库路径，tiers 提供 DSH 配置，worker 提供单 Worker 运行状态",
+      "models": "?action=models → data={routes:[{provider,models:[{id,name}]}],errors:[{provider,message}]}；由 Host ctx.llm 获取",
+      "task": "?action=task&id=TB_ID → data=完整任务",
+      "pipeline": "?action=pipeline&id=PL_ID → data=完整流水线（含 isolation 模式与 merge 收尾记录）"
+    },
+    "post": {
+      "save_setup": "{action,workers:{high|mid|low:{provider:'dsh',model,dsh_provider,dsh_profile,dsh_home,dsh_timeout_seconds}}} → data={workers}；保留其他配置与秘密",
+      "config_save": "{action,executor:'claude_cli',tiers} → data={claude_cli}；更新 Claude CLI 三档配置",
+      "enqueue": "{action,executor?,queue,title,prompt,workspace,manual,accept_command?} → data=task；executor 缺省兼容 DSH",
+      "cancel": "{action,id} → data=task",
+      "worker_start": "{action,queue} → data=worker",
+      "worker_stop": "{action,queue} → data=worker",
+      "pipeline_submit": "{action,document} → data=pipeline；document.workspace 必填（不再回退到 cwd 或临时目录）；document.isolation 可选 shared|worktree（缺省 shared）：worktree 要求 workspace 是 git 仓库，每个非 read 步骤在独立 worktree/分支执行，验收通过后先提交并记录 step.commit，失败或 rejected 保留 worktree 不提交；shared 模式下超出 scope 的改动记入 step.scope_outside，仅作提示；步骤可声明 deliverables（工作目录内相对路径数组），结算时逐个检查文件是否存在，缺失即 rejected 且下游不放行，通过后 step.files 记录已核对文件与字节数；步骤结算时记录 step.changes（added/modified/deleted，相对工作目录）；全部步骤 done 后，worktree 模式按拓扑顺序以 --no-ff 合并回主工作区、校验每个已完成写步骤的提交都已并入主 HEAD、清理 worktree，冲突、漏合并或残留即 blocked，收尾结果写入 pipeline.merge={merged,merged_at,leftover}；文档可带 accept，失败即 blocked",
+      "pipeline_resume": "{action,id} → data=pipeline",
+      "pipeline_delete": "{action,id} → data={id,deleted_tasks}；删除流水线、关联规划记录及全部步骤任务，运行中的任务会被取消",
+      "pipeline_retry": "{action,id,queue?} → data=pipeline；跳过已成功步骤，失败步骤可换模型档位后重新执行",
+      "pipeline_check": "{action,id,ack?,note?} → data={drift,goal_check,acked}；读取目标偏离报告；ack=true 时更新 pipeline.goal_check 中的最近一次人工核对（note 最多 200 字），不触发重跑、复核或放行",
+      "step_review": "{action,id,step,queue?} → data=pipeline；只为 rejected 步骤追加 AI 复核任务，queue 默认 high、可显式降级到 mid/low；复核记录写入 step.reviews，当前执行的复核通过且交付物齐全时自动推进下游并保留原拒绝记录；Worker 因额度自动换档时，记录里带 fallback{from,to}",
+      "task_retry": "{action,id,queue?} → data=task；重新执行已结束任务，queue 省略则沿用原模型档位",
+      "plan_submit": "{action,goal,workspace,workspaces?: string[],attachments?: [{name,data: base64}]} → data={task_id,task_status,status,goal,workspace,workspaces,pipeline_id,error,title,attachments:[{name,size}]}；带附件的请求使用 ?action=plan_submit，最多 8 个、合计 10 MiB；workspace 必填（支持附加 workspaces 跨多仓库协作），write 步骤必须声明 deliverables；只创建高档规划任务，验收通过后才派发流水线"
+    }
+  },
+  "cli_api": {
+    "command": "tb api",
+    "stdin": "一个 JSON 请求，action 与 http 中除 models 外一致",
+    "stdout": "一个 JSON 响应；成功 {ok:true,data}，失败 {ok:false,error:{code,message}}",
+    "rules": [
+      "不输出密钥",
+      "测试只用临时 TB_DATA_DIR",
+      "不经过 shell",
+      "setup 保存重新读取最新配置，保留未知字段"
+    ]
+  },
+  "task_summary": [
+    "id",
+    "tier",
+    "executor",
+    "title",
+    "status",
+    "created_at",
+    "updated_at",
+    "started_at",
+    "finished_at",
+    "worker",
+    "attempt_id",
+    "manual",
+    "artifact",
+    "error",
+    "pipeline_id",
+    "step_id"
+  ],
+  "setup": {
+    "tiers": [
+      "high",
+      "mid",
+      "low"
+    ],
+    "default": {
+      "provider": "dsh",
+      "model": "",
+      "dsh_provider": ""
+    },
+    "model_source": "Host ctx.llm.listProviders() 与 await ctx.llm.listModels(provider)，不得硬编码模型",
+    "fields": [
+      "dsh_profile",
+      "dsh_home",
+      "provider+model 联合选择",
+      "跟随 Profile 默认模型"
+    ]
+  },
+  "client": {
+    "format": "纯 JavaScript window.__ModuleLoader__.load + React.createElement，无 JSX、无构建依赖",
+    "slots": [
+      "sidebar.panellist id=tb-console 注册左侧入口",
+      "main key=tb-console 渲染原生主面板",
+      "shell.overlay 保留显式事件触发的全页控制台"
+    ],
+    "pages": {
+      "setup": "三档 Worker 配置、真实模型目录、默认模型、保存反馈",
+      "pipeline": "列表、步骤 DAG/状态、详情、JSON 提交、resume",
+      "queue": "状态统计、任务过滤与详情、manual 入队、取消、Worker 启停、自动刷新"
+    },
+    "states": [
+      "loading",
+      "empty",
+      "error",
+      "saving",
+      "submitting",
+      "offline"
+    ],
+    "design": "深色工业控制台，锐利边界、等宽数据字体、酸橙状态色、非对称布局、克制动效、reduced-motion、响应式与键盘可访问；禁止紫色渐变和伪造演示数据"
+  }
+}

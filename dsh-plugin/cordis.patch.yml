@@ -1,0 +1,5 @@
+# Mount the Node Host when this package is installed into the web Profile.
+# The browser module is discovered from dsh.client in package.json.
+- insert:
+    - id: tb-console
+      name: dsh-tb-console
