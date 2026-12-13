@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TB Client Visual Acceptance</title>
+<!-- Preview URL: ?page=home|pipeline|queue|config&state=normal|empty|loading|error&native=1 -->
+<style>
+  html,body { margin:0; min-height:100%; background:#f4f5f9; }
+  #root { min-height:100vh; }
+  #root > .tbc { min-height:100vh; }
+  #preview-fallback { margin:24px; padding:16px; border:1px solid #efc4cc; border-radius:8px; background:#fff5f7; color:#a62940; font:14px/1.6 system-ui,sans-serif; }
+  #preview-fallback[hidden] { display:none; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<div id="preview-fallback" hidden role="alert">
+  预览所需的 React UMD 未加载。请在联网环境打开本页，或把 React 18 的 UMD 文件放到本机可访问的 CDN 地址；页面本身不依赖任何本机绝对路径。
+</div>
+<!-- No build step: the preview loads the real plugin module by a relative path
+     and mocks only the host API. React stays a CDN UMD dependency so the
+     repository keeps no vendored framework or machine-specific path. -->
+<script src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js" crossorigin></script>
+<script src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js" crossorigin></script>
+<script>
+window.previewErrors = [];
+window.addEventListener("error", (event) => previewErrors.push(event.message || "preview error"));
+window.addEventListener("unhandledrejection", (event) => previewErrors.push(String(event.reason && event.reason.message || event.reason || "preview rejection")));
+const previewQuery = new URLSearchParams(location.search);
+const PAGE_ALIASES = { home: "home", pipeline: "pipeline", queue: "queue", config: "config", setup: "config", brain: "home" };
+const PREVIEW_PAGES = ["home", "pipeline", "queue", "config"];
+const PREVIEW_STATES = ["normal", "empty", "loading", "error"];
+const previewPage = PAGE_ALIASES[previewQuery.get("page")] || "home";
+const previewState = PREVIEW_STATES.includes(previewQuery.get("state")) ? previewQuery.get("state") : "normal";
+const previewNative = previewQuery.get("native") === "1";
+
+const now = new Date().toISOString();
+const earlier = new Date(Date.now() - 9 * 60 * 1000).toISOString();
+const finished = new Date(Date.now() - 2 * 60 * 1000).toISOString();
+const worker = { worker: "tb-worker", running: false, starting: false, state: "stopped", tier: "mid", model: "", heartbeat_at: now, concurrency: 1 };
+const tiers = {};
+for (const queue of ["high", "mid", "low"]) {
+  tiers[queue] = {
+    provider: "dsh", model: "", dsh_provider: "", dsh_profile: "tb-agent",
+    dsh_home: "~/.dsh", dsh_timeout_seconds: 1800, use_proxy: false, proxy_url: "",
+  };
+}
+const claudeCli = {};
+for (const queue of ["high", "mid", "low"]) claudeCli[queue] = { model: queue === "high" ? "opus" : queue === "mid" ? "sonnet" : "haiku", command: "claude", timeout_seconds: 1800 };
+const tasks = [
+  {
+    id: "tb-20261204-174652-d8b4db", queue: "high", tier: "high", title: "实现 Setup / Pipeline / Queue 三页 Client",
+    status: "done", created_at: earlier, updated_at: now, started_at: earlier, finished_at: finished,
+    worker: "high", attempt_id: "attempt-01", manual: false, artifact: "dsh-plugin/client.js", error: "",
+    pipeline_id: "pl-20261204-174652-bf683f", step_id: "plugin-client",
+    prompt: "把三页控制台接入现有 Host API，并保持无构建方式。",
+    result: "三页已接入；刷新与键盘交互回归通过。",
+    acceptance: { type: "text", status: "done", error: "", output: "ok" },
+    execution: {
+      found: true, attempt_id: "attempt-01", event_count: 7, tool_calls: 3,
+      event_types: { assistant: 2, tool_call: 3, system: 2 },
+      events: [0, 1, 2, 3, 4, 5, 6].map((index) => ({ index, summary: ["读取 client.js", "写入样式令牌", "执行 UI 回归", "检查队列键盘", "检查画布焦点", "汇总结果", "完成"][index] })),
+      stderr_tail: "", truncated: false,
+    },
+    step: {
+      id: "plugin-client", title: "实现三页 Client", status: "done", task_id: "tb-20261204-174652-d8b4db",
+      workspace: "~/tb", accept: { type: "command", argv: ["python3", "-m", "unittest"] },
+      files: [{ path: "dsh-plugin/client.js", size: 228729 }, { path: "tests/test_home_conversations.py", size: 9948 }],
+      changes: { counts: { added: 2, modified: 1, deleted: 0 }, added: ["dsh-plugin/client.js", "tests/test_home_conversations.py"], modified: ["dsh-plugin/index.js"], deleted: [] },
+      artifact: "三页 Client 与回归测试", deliverables: ["dsh-plugin/client.js"], reviews: [{ status: "done", conclusion: "pass", tier: "high", summary: "接口契约一致", evidence: ["回归 27 tests OK"] }],
+    },
+  },
+  {
+    id: "tb-20261204-182840-1e12e0", queue: "mid", tier: "mid", title: "插件接口对齐与独立集成验收",
+    status: "running", created_at: earlier, updated_at: now, started_at: earlier, finished_at: "",
+    worker: "mid", attempt_id: "attempt-02", manual: false, artifact: "", error: "",
+    pipeline_id: "pl-20261204-182840-cd3e7e", step_id: "plugin-integration", prompt: "对齐 Host 与 Client 的 action 契约。", result: "",
+    acceptance: { type: "text", status: "pending" }, execution: { found: false, events: [] },
+    step: { id: "plugin-integration", title: "接口对齐与集成验收", status: "running", task_id: "tb-20261204-182840-1e12e0", workspace: "~/tb", accept: { type: "text" }, files: [], changes: {}, reviews: [] },
+  },
+  {
+    id: "tb-20261204-manual-check", queue: "low", tier: "low", title: "外部 Agent 手动交接任务",
+    status: "pending", created_at: earlier, updated_at: now, started_at: "", finished_at: "",
+    worker: "", attempt_id: "", manual: true, artifact: "", error: "",
+    pipeline_id: "", step_id: "", prompt: "检查外部 Agent 的交接说明。", result: "",
+    acceptance: { status: "pending" }, execution: { found: false, events: [] }, step: null,
+  },
+];
+const pipelines = [
+  {
+    id: "pl-20261204-174652-bf683f", title: "DSH TB 控制台插件", status: "done", review_status: "review_passed",
+    created_at: earlier, updated_at: now, workspace: "~/tb", isolation: "shared",
+    accept: { type: "text" }, gate: { status: "passed", output: "all checks passed", at: finished },
+    merge: { mode: "shared", merged: 3, merged_at: finished, leftover: [] },
+    steps: [
+      { id: "plugin-host", title: "实现插件 Host 与本机 API", status: "done", task_id: "tb-host", needs: [], workspace: "~/tb", accept: { type: "text" }, files: [{ path: "dsh-plugin/index.js", size: 17682 }] },
+      { id: "plugin-client", title: "实现三页 Client", status: "done", task_id: "tb-client", needs: ["plugin-host"], workspace: "~/tb", accept: { type: "command" }, files: [{ path: "dsh-plugin/client.js", size: 228729 }] },
+      { id: "plugin-integration", title: "接口对齐与集成验收", status: "done", task_id: "tb-integration", needs: ["plugin-host", "plugin-client"], workspace: "~/tb", accept: { type: "text" }, files: [] },
+    ],
+  },
+  {
+    id: "pl-20261204-182840-cd3e7e", title: "队列与画布交互打磨", status: "running", created_at: earlier, updated_at: now, workspace: "~/tb", isolation: "worktree",
+    accept: { type: "command" }, gate: { status: "pending" }, steps: [
+      { id: "polish", title: "统一视觉层级与响应式微交互", status: "running", task_id: "tb-20261204-182840-1e12e0", needs: [], workspace: "~/tb", accept: { type: "text" }, files: [] },
+    ],
+  },
+];
+const plans = [
+  {
+    task_id: "tb-20261204-174652-d8b4db", task_status: "done", status: "done", title: "DSH TB 控制台插件",
+    goal: "阅读现有控制台代码，统一视觉层级并补齐响应式微交互。", workspace: "~/tb", workspaces: ["~/tb"],
+    pipeline_id: "pl-20261204-174652-bf683f", error: "", created_at: earlier, updated_at: now,
+    started_at: earlier, finished_at: finished,
+    progress: {
+      state: "done", done: 3, total: 3, attention: [], retryable: false, review_step: null,
+      started_at: earlier, finished_at: finished, updated_at: now,
+      outputs: [{ step_id: "plugin-client", title: "实现三页 Client", files: [{ path: "dsh-plugin/client.js", size: 228729 }, { path: "tests/test_visual_polish_ui.py", size: 12000 }], changes: { counts: { added: 3, modified: 1, deleted: 0 } } }],
+      drift: { signals: [], goal_check: { at: now, note: "与目标一致" } },
+    },
+  },
+  {
+    task_id: "tb-20261204-182840-1e12e0", task_status: "running", status: "running", title: "队列与画布交互打磨",
+    goal: "在不改变信息架构的前提下，让按钮、列表行和画布节点拥有一致的轻量反馈。", workspace: "~/tb", workspaces: ["~/tb"],
+    pipeline_id: "pl-20261204-182840-cd3e7e", error: "", created_at: earlier, updated_at: now,
+    started_at: earlier, finished_at: null,
+    progress: {
+      state: "running", done: 0, total: 1, attention: [], retryable: false, review_step: null,
+      started_at: earlier, finished_at: null, updated_at: now, outputs: [],
+      drift: { signals: [{ code: "scope", level: "warning", step_id: "polish", message: "改动范围比声明的略宽，请确认。" }], goal_check: null },
+    },
+  },
+];
+const counts = {
+  task_status: { pending: 1, running: 1, done: 1, failed: 0, canceled: 0, needs_input: 0, input_blocked: 0 },
+  by_tier: {
+    high: { pending: 0, running: 0, done: 1, failed: 0, canceled: 0, needs_input: 0, input_blocked: 0 },
+    mid: { pending: 0, running: 1, done: 0, failed: 0, canceled: 0, needs_input: 0, input_blocked: 0 },
+    low: { pending: 1, running: 0, done: 0, failed: 0, canceled: 0, needs_input: 0, input_blocked: 0 },
+  },
+};
+const normalOverview = { worker, tiers, config: { claude_cli: claudeCli }, workspaces: ["~/tb"], tasks, pipelines, plans, counts };
+const emptyOverview = {
+  worker: { ...worker, running: false }, tiers, config: { claude_cli: claudeCli }, workspaces: [],
+  tasks: [], pipelines: [], plans: [], counts: { task_status: { pending: 0, running: 0, done: 0, failed: 0, canceled: 0, needs_input: 0, input_blocked: 0 }, by_tier: counts.by_tier },
+};
+const routes = [
+  { provider: "moark", models: [{ id: "auto", name: "auto" }] },
+  { provider: "chatgpt-siwc", models: [{ id: "gpt-6.2-sol", name: "GPT-6.2-Sol" }, { id: "gpt-6.1-terra", name: "GPT-6.1-Terra" }] },
+];
+const templateTask = tasks[0];
+
+function jsonResponse(data, ok = true, status = 200) {
+  return new Response(JSON.stringify(ok ? { ok: true, data } : { ok: false, error: { message: data } }), {
+    status, headers: { "Content-Type": "application/json" },
+  });
+}
+
+window.fetch = async function previewFetch(url, options) {
+  const requestUrl = new URL(url, location.href);
+  const body = options && options.body ? JSON.parse(options.body) : {};
+  const action = requestUrl.searchParams.get("action") || body.action || "";
+  if (previewState === "loading") return new Promise(() => {});
+  if (previewState === "error" && (action === "overview" || action === "models")) {
+    return jsonResponse("模拟连接失败：无法读取 TB 服务（预览错误态）", false, 503);
+  }
+  if (action === "overview") return jsonResponse(previewState === "empty" ? emptyOverview : normalOverview);
+  if (action === "models") return jsonResponse({ routes: previewState === "empty" ? [] : routes, errors: [] });
+  if (action === "task") {
+    const id = requestUrl.searchParams.get("id");
+    const found = tasks.find((item) => item.id === id) || templateTask;
+    return jsonResponse(found);
+  }
+  if (action === "pipeline") {
+    const id = requestUrl.searchParams.get("id");
+    return jsonResponse(pipelines.find((item) => item.id === id) || pipelines[0]);
+  }
+  if (action === "save_setup") {
+    const next = { ...tiers, ...(body.tiers || {}) };
+    return jsonResponse({ worker, tiers: next, config: { claude_cli: claudeCli }, workspaces: ["~/tb"] });
+  }
+  if (action === "worker_start" || action === "worker_stop") {
+    return jsonResponse({ ...worker, running: action === "worker_start" });
+  }
+  return jsonResponse(templateTask);
+};
+
+window.__ModuleLoader__ = {
+  load(def) {
+    window.clientModule = def.factory((id) => {
+      if (id === "react") return window.React;
+      throw new Error("unknown module " + id);
+    });
+  },
+};
+window.previewComponents = {};
+window.previewCtx = {
+  slots: {
+    inject(name, factory) { factory(); return () => {}; },
+    register(entry, component) { previewComponents[entry.name] = component; return () => {}; },
+  },
+  effect(fn) { return fn(); },
+  layout: { selectPanel() {} },
+};
+</script>
+<script src="../dsh-plugin/client.js"></script>
+<script>
+function previewFallback(message) {
+  const node = document.getElementById("preview-fallback");
+  if (!node) return;
+  node.hidden = false;
+  node.textContent = message;
+}
+
+function previewBoot() {
+  if (!window.React || !window.ReactDOM || !window.clientModule) {
+    previewFallback("预览所需的 React UMD 或 client.js 未加载；检查网络后刷新。");
+    return;
+  }
+  try {
+    clientModule.apply(previewCtx);
+  } catch (error) {
+    previewFallback("插件初始化失败：" + (error && error.message || error));
+    return;
+  }
+  const component = previewComponents[previewNative ? "main" : "shell.overlay"];
+  if (!component) {
+    previewFallback("预览槽位未注册：缺少 " + (previewNative ? "main" : "shell.overlay") + "。");
+    return;
+  }
+  ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(component));
+  setTimeout(() => {
+    if (!previewNative) window.dispatchEvent(new CustomEvent("tb-console:open", { detail: { page: previewPage } }));
+    document.documentElement.dataset.previewReady = "true";
+  }, 150);
+}
+
+function previewReport() {
+  const visible = [...document.querySelectorAll("body *")].filter((element) =>
+    element.getClientRects().length && getComputedStyle(element).visibility !== "hidden");
+  const allowedScroller = (element) => element.closest(".tbc-viewport,.tbc-pipeline-list,.tbc-convolist,.tbc-drawer,.tbc-taskdetail");
+  const outside = visible
+    .filter((element) => !allowedScroller(element))
+    .filter((element) => {
+      const rect = element.getBoundingClientRect();
+      return rect.width > 0 && (rect.left < -2 || rect.right > innerWidth + 2);
+    })
+    .slice(0, 20)
+    .map((element) => ({
+      tag: element.tagName,
+      class: String(element.className).slice(0, 100),
+      text: (element.textContent || "").trim().slice(0, 100),
+    }));
+  const shell = document.querySelector(".tbc");
+  const content = document.querySelector(".tbc-content");
+  const page = document.querySelector(".tbc-page");
+  const tokenNames = [
+    "--tb-color-bg", "--tb-color-surface", "--tb-color-ink", "--tb-color-muted",
+    "--tb-color-border", "--tb-color-accent", "--tb-color-danger",
+    "--tb-space-2", "--tb-space-4", "--tb-radius-md", "--tb-radius-lg",
+    "--tb-shadow-1", "--tb-motion-fast", "--tb-ease", "--tb-control", "--tb-touch",
+  ];
+  const computed = shell ? getComputedStyle(shell) : null;
+  const designTokens = computed ? Object.fromEntries(tokenNames.map((name) => [name, computed.getPropertyValue(name).trim()])) : {};
+  const horizontalScrollers = [".tbc-viewport", ".tbc-pipeline-list", ".tbc-convolist"]
+    .map((selector) => {
+      const element = document.querySelector(selector);
+      if (!element) return null;
+      return { selector, scrollWidth: element.scrollWidth, clientWidth: element.clientWidth, scrollable: element.scrollWidth > element.clientWidth + 1 };
+    })
+    .filter(Boolean);
+  const report = {
+    title: document.title,
+    page: previewPage,
+    state: previewState,
+    native: previewNative,
+    ready: document.documentElement.dataset.previewReady === "true",
+    errors: window.previewErrors,
+    textLength: (document.body.innerText || "").trim().length,
+    headings: [...document.querySelectorAll("h1,h2,h3")].map((node) => node.textContent.trim()),
+    buttons: [...document.querySelectorAll("button")].map((node) => node.getAttribute("aria-label") || node.textContent.trim()).slice(0, 40),
+    inputs: document.querySelectorAll("input,select,textarea").length,
+    role: shell?.getAttribute("role") || null,
+    bodyOverflow: document.body.style.overflow,
+    viewportWidth: innerWidth,
+    documentWidth: document.documentElement.scrollWidth,
+    documentOverflow: document.documentElement.scrollWidth > innerWidth + 1,
+    contentOverflow: content ? content.scrollWidth > content.clientWidth + 1 : false,
+    pageOverflow: page ? page.scrollWidth > page.clientWidth + 1 : false,
+    outside,
+    horizontalScrollers,
+    reducedMotion: matchMedia("(prefers-reduced-motion: reduce)").matches,
+    designTokens,
+    hasConsole: Boolean(shell),
+    emptyStates: document.querySelectorAll(".tbc-empty,.tbc-qplaceholder,.tbc-flow-empty,.tbc-convoempty").length,
+  };
+  const script = document.createElement("script");
+  script.type = "application/json";
+  script.id = "preview-diagnostics";
+  script.textContent = JSON.stringify(report);
+  document.body.appendChild(script);
+  return report;
+}
+
+previewBoot();
+setTimeout(previewReport, 1800);
+</script>
+</body>
+</html>

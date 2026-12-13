@@ -1,21 +1,12 @@
-# Python
+.tb/
+.tools/
+.preview/
+.dsh-desktop-backup-*/
+.tb-pipeline-preview.png
 __pycache__/
 *.py[cod]
-*.egg-info/
 .venv/
-venv/
-
-# OS
+node_modules/
 .DS_Store
-
-# 本地数据与密钥（默认在 ~/.tb/，这里兜底防止误拷进来）
-*.env
-secrets.env
-config.yaml
-
-# tb 运行数据（防止把数据目录指到仓库里时误提交）
-.lock
-queues/
-workers/
-logs/
-factories/
+*.orig
+*.rej
