@@ -13,6 +13,7 @@ from tb.attachments import attachment_context, save_attachments
 from tb.config import task_executor
 from tb.paths import TIERS
 from tb.pipeline import (
+    _is_git_workspace,
     _normalize_gate_accept,
     _step_allow_failure,
     _step_scope,
@@ -25,6 +26,14 @@ from tb.pipeline import (
 )
 from tb.plan_template import render_plan_prompt
 from tb.store import FileLock, enqueue_task, find_task, new_task_id, write_task_file
+from tb.task_policy import validate_task_prompt
+from tb.work_scope import (
+    items_block,
+    normalize_items,
+    scaled_pipeline_title,
+    scaled_title,
+    validate_bounded_prompt,
+)
 
 MAX_STEPS = 16
 MAX_GOAL_CHARS = 1200
@@ -158,6 +167,20 @@ def _normalize_plan_questions(
     return bodies, refs
 
 
+def _planned_isolation(document: dict[str, Any]) -> str:
+    """Default new single-repository code plans to one Host-owned worktree."""
+    steps = document.get("steps") or []
+    primary = document["workspace"]
+    if not any(step.get("mode") == "write" for step in steps):
+        return "shared"
+    if any((step.get("workspace") or primary) != primary for step in steps):
+        return "shared"
+    if any(step.get("allow_failure") and step.get("mode") != "read" for step in steps):
+        # Allowed failures need an isolated dirty checkout, not a shared one.
+        return "shared"
+    return "shared_worktree" if _is_git_workspace(primary) else "shared"
+
+
 def normalize_proposal(value: Any, workspace: Any, *, workspaces: Any = None) -> dict[str, Any]:
     """Require a small declarative DAG in the user-selected workspace(s).
 
@@ -218,10 +241,14 @@ def normalize_proposal(value: Any, workspace: Any, *, workspaces: Any = None) ->
             if step_workspace not in allowed_set:
                 raise ValueError(f"{step_id}：workspace 不在获准工作目录列表内: {step_workspace}")
         user_prompt = _text(item["prompt"], "任务提示词", 3700)
+        items = normalize_items(item.get("items"), step_id)
+        validate_bounded_prompt(user_prompt, items, step_id)
+        step_title = scaled_title(_text(item["title"], "步骤标题", 100), items)
         step_doc: dict[str, Any] = {
             "id": step_id,
-            "title": _text(item["title"], "步骤标题", 100),
+            "title": step_title,
             "prompt": user_prompt,
+            "items": items,
             "tier": tier,
             "mode": mode,
             "needs": list(dict.fromkeys(needs)),
@@ -251,7 +278,7 @@ def normalize_proposal(value: Any, workspace: Any, *, workspaces: Any = None) ->
         value.get("supplement_summary"), assumptions, document_open_questions
     )
     document = {
-        "title": _text(value["title"], "流水线标题", 100),
+        "title": scaled_pipeline_title(_text(value["title"], "流水线标题", 100), steps),
         "supervise": bool(value.get("supervise", True)),
         "accept": accept,
         "supplement_summary": supplement_summary,
@@ -262,6 +289,8 @@ def normalize_proposal(value: Any, workspace: Any, *, workspaces: Any = None) ->
         "supplements_ref": document_supplements_ref,
         "steps": [{**s, "prompt": _execution_prompt(s)} for s in steps],
     }
+    # Isolation is Host-owned operational policy, not planner free text.
+    document["isolation"] = _planned_isolation(document)
     validate_pipeline(document)
     by_id = {s["id"]: s for s in steps}
     ancestors: dict[str, set[str]] = {}
@@ -347,7 +376,10 @@ def _execution_prompt(step: dict[str, Any]) -> str:
         suffix = "结果需包含：" + "、".join(accept["values"])
     else:
         suffix = "运行命令并通过（退出码 0）：" + json.dumps(accept["argv"], ensure_ascii=False)
-    return f"{prefix}\n{step['prompt']}\n\n验收：{suffix}"
+    scope = items_block(step.get("items") or [])
+    prompt = f"{prefix}\n{scope}{step['prompt']}\n\n验收：{suffix}"
+    validate_task_prompt(prompt, label=f"{step['id']} prompt")
+    return prompt
 
 
 def _plan_prompt(goal: str, workspace: Path, *, workspaces: list[str] | None = None) -> str:

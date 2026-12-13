@@ -265,10 +265,16 @@ def coordinate(data_dir: Path, plan_id: str | None = None, *, answer_id: str | N
     found = False
     with FileLock(data_dir):
         for task in iter_tasks(data_dir, status="needs_input"):
+            # Workspace negotiation has its own parent-decision coordinator and
+            # no supplement question record.
+            if task.get("workspace_wait"):
+                continue
             pipeline_id = str(task.get("pipeline_id") or "")
             if not pipeline_id or (plan_id is not None and pipeline_id != plan_id):
                 continue
-            wait = task["input_wait"]
+            wait = task.get("input_wait")
+            if not isinstance(wait, dict):
+                continue
             # _move_task publishes the destination before removing the old
             # file. Heal a crash between those operations before any claim.
             paths = {state: task_path(task["id"], state, data_dir)
@@ -341,6 +347,11 @@ def coordinate(data_dir: Path, plan_id: str | None = None, *, answer_id: str | N
 def close_locked(task: dict[str, Any], data_dir: Path) -> None:
     """Close an unconsumed question on task cancellation/deletion (queue lock held)."""
     if task["status"] != "needs_input":
+        return
+    if task.get("workspace_wait"):
+        from tb.workspace_requests import close_locked as close_workspace_locked
+
+        close_workspace_locked(task, data_dir)
         return
     task_path(task["id"], "running", data_dir).unlink(missing_ok=True)
     path = _path(data_dir, task["pipeline_id"])

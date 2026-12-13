@@ -134,6 +134,48 @@ class PluginApiTests(unittest.TestCase):
         self.assertNotIn(secret, raw)
         self.assertFalse((self.home / ".tb").exists())
 
+    def test_overview_recovers_a_stored_legacy_agy_step_with_dsh(self) -> None:
+        from tb.pipeline import load_pipeline, submit_pipeline
+
+        with mock.patch("tb.pipeline._autostart", lambda *_args, **_kwargs: None):
+            pipeline = submit_pipeline({
+                "title": "legacy executor recovery",
+                "workspace": str(self.root),
+                "steps": [
+                    {"id": "first", "title": "first", "prompt": "Return the first result."},
+                    {
+                        "id": "legacy", "title": "legacy", "prompt": "Return the legacy result.",
+                        "needs": ["first"], "executor": "dsh",
+                    },
+                ],
+            }, self.data_dir)
+        # Simulate a pipeline saved before agy_cli was removed. New submissions
+        # still go through the strict task_executor validation in _compile().
+        path = self.data_dir / "pipelines" / f"{pipeline['id']}.json"
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        stored["steps"][1]["executor"] = "agy_cli"
+        path.write_text(json.dumps(stored, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        first = claim_next(None, "test-worker", self.data_dir)
+        assert first is not None
+        finish_task(first["id"], "first done", self.data_dir, attempt_id=first["attempt_id"])
+
+        data = self.api("overview")
+        recovered = load_pipeline(pipeline["id"], self.data_dir)
+        legacy = next(step for step in recovered["steps"] if step["id"] == "legacy")
+        self.assertEqual(legacy["status"], "queued")
+        queued = find_task(legacy["task_id"], self.data_dir)
+        assert queued is not None
+        self.assertEqual(queued["executor"], "dsh")
+        self.assertTrue(any(item["id"] == pipeline["id"] for item in data["pipelines"]))
+
+        rejected, _ = self.api_raw(json.dumps({
+            "action": "enqueue", "executor": "agy_cli", "tier": "mid", "manual": True,
+            "title": "must reject new AGY", "prompt": "p", "workspace": str(self.root),
+        }))
+        self.assertFalse(rejected["ok"], rejected)
+        self.assertIn("executor 必须是 dsh 或 claude_cli", json.dumps(rejected, ensure_ascii=False))
+
     def test_claude_configuration_and_routing_are_independent_of_dsh(self) -> None:
         dsh = self.api("overview")["tiers"]["mid"]
         saved = self.api(
@@ -296,6 +338,27 @@ class PluginApiTests(unittest.TestCase):
         self.assertEqual(overview["pipelines"][0]["id"], pipeline["id"])
         self.assertIn("steps", overview["pipelines"][0])
         self.assertEqual(overview["counts"]["by_tier"]["low"]["pending"], 1)
+
+    def test_pipeline_pause_and_resume(self) -> None:
+        pipeline = self.api("pipeline_submit", document={
+            "title": "Pause API",
+            "workspace": str(self.root),
+            "steps": [
+                {"id": "first", "title": "First", "prompt": "Return first.", "accept": {"type": "fields", "fields": ["summary"]}},
+                {"id": "second", "title": "Second", "prompt": "Return second.", "needs": ["first"], "accept": {"type": "fields", "fields": ["summary"]}},
+            ],
+        })
+        first_task = pipeline["steps"][0]["task_id"]
+        paused = self.api("pipeline_pause", id=pipeline["id"], note="补充证据")
+        self.assertEqual(paused["status"], "paused")
+        self.assertEqual(paused["pause"]["note"], "补充证据")
+        self.assertEqual(paused["steps"][0]["status"], "waiting")
+        self.assertIsNone(paused["steps"][0]["task_id"])
+        self.assertEqual(find_task(first_task, self.data_dir)["status"], "canceled")
+        resumed = self.api("pipeline_resume", id=pipeline["id"])
+        self.assertNotIn("pause", resumed)
+        self.assertEqual(resumed["steps"][0]["status"], "queued")
+        self.assertIsNotNone(resumed["steps"][0]["task_id"])
 
     def test_completed_pipeline_task_detail_includes_rejected_acceptance_and_result(self) -> None:
         pipeline = self.api("pipeline_submit", document={

@@ -25,14 +25,14 @@
 | **4. 订阅或额度限制** | 触发 429 限流、5 小时窗口或周配额耗尽、订阅插件未绑定 `credentials` 服务，或推理网关返回 `500/503`。此外启动期目录探测慢也易误判为卡住。 | - 启动期同步调用（如 DSH 插件安装 180 秒 / 模型目录发现 15 秒 / Provider 同步 10 秒）表现为启动无输出。<br>- 执行期重试或网关挂起拖长耗时，最终报 API / 配额错误。 | **不能绕过配额，可自动降档**：DSH 执行器会按配置依次尝试 lower 档位；显式选择的 `claude_cli` 失败则停在明确错误，不暗中换执行器。 |
 
 > **附：两类易被误判为“授权卡住”的进程管道现象**
-> - **孙进程持有 `stdout` 管道**：执行器若派生出脱离进程组的后台子进程并继承了 `stdout`，即便主进程已产出结果并退出，TB 读取线程仍会因等不到 `EOF` 而阻塞到 `TimeoutError`，且已产出的结果会被丢弃。
+> - **孙进程持有 `stdout` 管道**：执行器若派生出脱离进程组的后台子进程并继承了 `stdout`，TB 读取线程可能因等不到 `EOF` 而阻塞。截止时间内已经收到的完整 `final`/`result` 会保留并进入验收，只有未收到终态结果的执行才按超时失败。
 > - **缺乏空闲心跳拆分**：Worker 主循环按 `0.1` 秒轮询进程状态，但仅靠总截止时间（默认 900 秒）兜底；若把 `timeout_seconds` 配置得过大（例如数小时），任何交互挂起或网络假死都会被放大为近似无限等待。
 
 ---
 
 ## 二、现状说明
 
-当前 `tb/config.py`（`DEFAULT_CONFIG`）与 `tb/plugin_api.py` **没有跨执行器的全局自动授权配置块**；所有内置执行器都在独立进程组（`start_new_session`）中无 TTY 运行，超时按 `task.timeout_seconds` → `workers.<tier>.dsh_timeout_seconds`（或 `resources.execution_timeout_seconds`）→ 默认 `900` 秒结算，超时先发 `SIGTERM`，`0.2` 秒后仍存活则 `SIGKILL`。权限拒绝后**不会自动重试或暗中降级到其他执行器**。
+当前 `tb/config.py`（`DEFAULT_CONFIG`）与 `tb/plugin_api.py` **没有跨执行器的全局自动授权配置块**；所有内置执行器都在独立进程组（`start_new_session`）中无 TTY 运行，超时按 `task.timeout_seconds` → `workers.<tier>.dsh_timeout_seconds`（或 `resources.execution_timeout_seconds`）→ 默认 `900` 秒结算，首次执行与验收重试共享同一预算，超时先发 `SIGTERM`，`0.2` 秒后仍存活则 `SIGKILL`。权限拒绝后**不会自动重试或暗中降级到其他执行器**。
 
 ### 2.1 Claude Code CLI（`claude_cli`）：`acceptEdits` 与五工具白名单
 

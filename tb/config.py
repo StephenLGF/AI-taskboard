@@ -409,6 +409,19 @@ def task_executor(value: Any) -> str:
     return value
 
 
+def persisted_task_executor(value: Any) -> str:
+    """Route the removed AGY executor only when resuming already-stored work.
+
+    Submission APIs must use task_executor() and keep rejecting agy_cli.  A
+    waiting task from an older version must not prevent overview/reconcile
+    from loading every pipeline, so its future execution uses DSH instead.
+    Finished execution metadata is historical and never passes through here.
+    """
+    if value == "agy_cli":
+        return "dsh"
+    return task_executor(value)
+
+
 def _proxy_settings(raw: dict[str, Any], name: str) -> dict[str, Any]:
     use_proxy = raw.get("use_proxy", False)
     if not isinstance(use_proxy, bool):

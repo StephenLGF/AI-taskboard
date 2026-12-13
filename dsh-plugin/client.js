@@ -15,6 +15,7 @@
     planning: "规划中", dispatching: "派发中", dispatched: "已生成流水线",
     running: "执行中", reviewing: "验收中", review_passed: "复核通过", queued: "排队中", pending: "等待执行", waiting: "等待前置",
     needs_input: "等待回答", waiting_input: "等待回答", input_blocked: "输入阻塞",
+    paused: "已暂停", pausing: "正在暂停",
     done: "已完成", blocked: "已阻塞", rejected: "验收未通过", failed: "失败", canceled: "已取消",
   };
   const ACCEPT = { text: "结果非空", contains: "内容匹配", fields: "字段校验", command: "命令验收" };
@@ -25,9 +26,55 @@
   const STYLES = `
 .tbc, .tbc *, .tbc *::before, .tbc *::after { box-sizing: border-box; }
 .tbc {
-  --bg: #f5f6fa; --surface: #fff; --paper: #fafbfc; --text: #172133;
-  --muted: #546178; --border: #dce1eb; --accent: #493de5; --accent-ink: #3026b6;
-  --tint: #eeedff; --good: #197448; --danger: #a3283f;
+  /* Unified workspace tokens: colour, spacing, radius, border, shadow and
+     motion are declared once. Components consume the semantic aliases below
+     so a tone or density change stays consistent across all four pages. */
+  --tb-color-bg: #f4f5f9;
+  --tb-color-surface: #ffffff;
+  --tb-color-paper: #f8f9fc;
+  --tb-color-ink: #172033;
+  --tb-color-ink-soft: #3a455b;
+  --tb-color-muted: #55617a;
+  --tb-color-muted-strong: #46526a;
+  --tb-color-border: #dde2ec;
+  --tb-color-border-strong: #c8d0df;
+  --tb-color-accent: #4a3fdc;
+  --tb-color-accent-ink: #3127b5;
+  --tb-color-accent-tint: #efeeff;
+  --tb-color-accent-line: #c8c3fa;
+  --tb-color-focus: #6558ea;
+  --tb-color-info: #2563eb;
+  --tb-color-success: #18754a;
+  --tb-color-success-tint: #f2faf6;
+  --tb-color-warning: #93600f;
+  --tb-color-warning-tint: #fff9e9;
+  --tb-color-warning-line: #e7d5a5;
+  --tb-color-danger: #a62940;
+  --tb-color-danger-tint: #fff5f7;
+  --tb-color-danger-wash: #fffafb;
+  --tb-color-danger-line: #efc4cc;
+  --tb-space-1: 4px; --tb-space-2: 8px; --tb-space-3: 12px;
+  --tb-space-4: 16px; --tb-space-5: 20px; --tb-space-6: 24px; --tb-space-7: 32px;
+  --tb-radius-xs: 4px; --tb-radius-sm: 6px; --tb-radius-md: 8px;
+  --tb-radius-lg: 12px; --tb-radius-pill: 999px;
+  --tb-border: 1px solid var(--tb-color-border);
+  --tb-shadow-1: 0 1px 2px #1c25410d;
+  --tb-shadow-2: 0 4px 14px #1c254114;
+  --tb-shadow-3: 0 18px 44px #17213333;
+  --tb-motion-fast: 120ms;
+  --tb-motion-base: 180ms;
+  --tb-ease: cubic-bezier(.2,.8,.2,1);
+  --tb-control-sm: 28px;
+  --tb-control: 34px;
+  --tb-touch: 44px;
+  --tb-text-xs: 11px; --tb-text-sm: 12px; --tb-text-md: 13px; --tb-text-lg: 15px;
+  --tb-title: clamp(22px, 2.6vw, 32px);
+  /* Semantic aliases keep older selectors on the same palette while the
+     token layer above remains the single source of truth. */
+  --bg: var(--tb-color-bg); --surface: var(--tb-color-surface); --paper: var(--tb-color-paper);
+  --text: var(--tb-color-ink); --muted: var(--tb-color-muted); --border: var(--tb-color-border);
+  --accent: var(--tb-color-accent); --accent-ink: var(--tb-color-accent-ink);
+  --tint: var(--tb-color-accent-tint); --good: var(--tb-color-success); --danger: var(--tb-color-danger);
   display: flex; flex-direction: column; width: 100%; height: 100%; min-width: 0; min-height: 0;
   overflow: hidden; color-scheme: light; color: var(--text); background: var(--bg);
   font: 14px/1.55 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
@@ -35,33 +82,39 @@
 }
 .tbc [hidden] { display: none !important; }
 .tbc h1,.tbc h2,.tbc p { margin: 0; }
-.tbc h1 { font-size: clamp(24px, 3vw, 34px); line-height: 1.22; font-weight: 720; letter-spacing: -.025em; }
-.tbc h2 { font-size: 15px; line-height: 1.35; font-weight: 690; }
-.tbc small,.tbc time { color: var(--muted); font-size: 12px; }
+.tbc h1 { font-size: var(--tb-title); line-height: 1.2; font-weight: 730; letter-spacing: -.026em; color: var(--tb-color-ink); text-wrap: balance; }
+.tbc h2 { font-size: var(--tb-text-lg); line-height: 1.35; font-weight: 690; letter-spacing: -.012em; }
+.tbc small,.tbc time { color: var(--muted); font-size: var(--tb-text-sm); }
 .tbc button,.tbc input,.tbc select,.tbc textarea { font: inherit; color: inherit; }
 .tbc button { cursor: pointer; }
 .tbc button:disabled { cursor: default; opacity: .52; }
-.tbc :focus-visible { outline: 2px solid #6458f3; outline-offset: 2px; }
+.tbc :focus-visible { outline: 2px solid var(--tb-color-focus); outline-offset: 2px; }
 .tbc input,.tbc select,.tbc textarea {
-  width: 100%; min-width: 0; max-width: 100%; padding: 7px 10px; border: 1px solid var(--border); border-radius: 7px;
+  width: 100%; min-width: 0; max-width: 100%; padding: 7px 10px; border: var(--tb-border); border-radius: var(--tb-radius-md);
   background: var(--surface); line-height: 1.5;
+  transition: border-color var(--tb-motion-fast) var(--tb-ease), box-shadow var(--tb-motion-fast) var(--tb-ease);
 }
+.tbc input:hover,.tbc select:hover,.tbc textarea:hover { border-color: var(--tb-color-border-strong); }
+.tbc input:focus-visible,.tbc select:focus-visible,.tbc textarea:focus-visible { border-color: var(--tb-color-focus); box-shadow: 0 0 0 3px #6558ea22; }
 .tbc textarea { resize: vertical; }
 .tbc input::placeholder,.tbc textarea::placeholder { color: #66728a; }
-.tbc summary { cursor: pointer; color: var(--muted); font-size: 12px; padding-block: 5px; }
-.tbc-header { flex: 0 0 auto; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 16px; padding: 10px 24px; border-bottom: 1px solid var(--border); background: var(--surface); z-index: 1; }
+.tbc summary { cursor: pointer; color: var(--muted); font-size: var(--tb-text-sm); padding-block: 5px; }
+.tbc-header { flex: 0 0 auto; display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: var(--tb-space-4); padding: var(--tb-space-2) var(--tb-space-6); border-bottom: var(--tb-border); background: var(--surface); z-index: 1; }
+.tbc-header > * { min-width: 0; }
 .tbc-brand,.tbc-tools,.tbc-nav,.tbc-actions,.tbc-rowmeta { display: flex; align-items: center; gap: 9px; min-width: 0; }
-.tbc-brand strong { white-space: nowrap; font-size: 15px; letter-spacing: -.02em; }
-.tbc-mark { display: inline-grid; place-items: center; width: 30px; height: 30px; flex: 0 0 auto; border-radius: 7px; background: #493de5; color: #fff; font: 740 13px/1 system-ui; letter-spacing: -.04em; }
+.tbc-brand strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--tb-text-lg); letter-spacing: -.02em; }
+.tbc-mark { display: inline-grid; place-items: center; width: 30px; height: 30px; flex: 0 0 auto; border-radius: var(--tb-radius-md); background: var(--tb-color-accent); color: #fff; font: 740 13px/1 system-ui; letter-spacing: -.04em; box-shadow: var(--tb-shadow-1); }
 .tbc-smallmark { width: 26px; height: 26px; font-size: 11px; }
 .tbc-navmark { width: 22px; height: 22px; font-size: 10px; }
-.tbc-nav { gap: 4px; }
-.tbc-nav button { border: 0; background: transparent; color: var(--muted); padding: 6px 13px; border-radius: 7px; white-space: nowrap; }
+.tbc-nav { gap: var(--tb-space-1); }
+.tbc-nav button { border: 0; background: transparent; color: var(--muted); padding: 6px 13px; border-radius: var(--tb-radius-md); white-space: nowrap; transition: background-color var(--tb-motion-fast) var(--tb-ease), color var(--tb-motion-fast) var(--tb-ease); }
 .tbc-nav button:hover,.tbc-nav button[aria-current] { background: var(--tint); color: var(--accent-ink); }
-.tbc-nav button[aria-current] { font-weight: 690; }
+.tbc-nav button[aria-current] { font-weight: 690; box-shadow: inset 0 -2px 0 var(--tb-color-accent); }
+.tbc-nav button:active { background: #e3e1fb; }
 .tbc-tools { justify-content: flex-end; }
 .tbc-tools .tbc-button { min-width: 32px; padding-inline: 8px; font-size: 17px; line-height: 1; }
-.tbc-linkstate,.tbc-status { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 12px; line-height: 1.45; white-space: nowrap; }
+.tbc-linkstate,.tbc-status { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: var(--tb-text-sm); font-weight: 600; line-height: 1.45; white-space: nowrap; }
+.tbc-status { color: var(--tb-color-muted-strong); }
 .tbc-refreshstate { display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: min(220px, 42cqw); overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 12px; line-height: 1.45; white-space: nowrap; }
 .tbc-refreshstate[data-phase=pending] { color: var(--accent-ink); }
 .tbc-refreshstate[data-phase=success] { color: var(--good); }
@@ -69,38 +122,44 @@
 .tbc-refreshstate > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .tbc-refreshstate .tbc-spinner { width: 11px; height: 11px; border-width: 1.5px; flex: none; }
 .tbc-linkstate::before,.tbc-status::before,.tbc-worker i { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #8893a8; flex: none; }
-.tbc-linkstate[data-online=true]::before,.tbc-status:is([data-state=done],[data-state=dispatched],[data-state=review_passed])::before,.tbc-worker i[data-running=true] { background: #2c9c61; }
+.tbc-linkstate[data-online=true]::before,.tbc-status:is([data-state=done],[data-state=dispatched],[data-state=review_passed])::before,.tbc-worker i[data-running=true] { background: var(--tb-color-success); }
 .tbc-status:is([data-state=done],[data-state=dispatched],[data-state=review_passed]) { color: var(--good); }
 .tbc-status:is([data-state=running],[data-state=reviewing],[data-state=planning],[data-state=dispatching]) { color: var(--accent-ink); }
 .tbc-status:is([data-state=running],[data-state=reviewing],[data-state=planning],[data-state=dispatching])::before { background: var(--accent); }
-.tbc-status:is([data-state=needs_input],[data-state=waiting_input]) { color: #8a5a12; }
-.tbc-status:is([data-state=needs_input],[data-state=waiting_input])::before { background: #aa741d; }
+.tbc-status:is([data-state=needs_input],[data-state=waiting_input],[data-state=paused],[data-state=pausing]) { color: var(--tb-color-warning); }
+.tbc-status:is([data-state=needs_input],[data-state=waiting_input],[data-state=paused],[data-state=pausing])::before { background: var(--tb-color-warning); }
 .tbc-status:is([data-state=failed],[data-state=rejected],[data-state=blocked],[data-state=input_blocked]) { color: var(--danger); }
-.tbc-status:is([data-state=failed],[data-state=rejected],[data-state=blocked],[data-state=input_blocked])::before { background: #cf4a62; }
-.tbc-status:is([data-state=queued],[data-state=pending])::before { background: #aa741d; }
-.tbc-content { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
-.tbc-page { width: min(100%, 1480px); margin-inline: auto; padding: 27px clamp(16px, 3.1cqw, 42px) 32px; }
-.tbc-pagefill { display: flex; flex-direction: column; height: 100%; min-height: 0; padding: 12px clamp(12px, 1.9cqw, 22px) 12px; }
-.tbc-pagehead { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; align-items: center; margin-bottom: 19px; }
-.tbc-actions { flex-wrap: wrap; justify-content: flex-end; }
-.tbc-button { min-height: 33px; border: 1px solid var(--border); border-radius: 7px; padding: 5px 10px; background: var(--surface); font-weight: 570; white-space: nowrap; }
-.tbc-button:not(:disabled):hover,.tbc-button[aria-pressed=true] { background: var(--tint); color: var(--accent-ink); border-color: #c7c3fa; }
-.tbc-primary { background: var(--accent); color: #fff !important; border-color: var(--accent); }
-.tbc-primary:not(:disabled):hover { background: #382bd4; color: #fff; }
+.tbc-status:is([data-state=failed],[data-state=rejected],[data-state=blocked],[data-state=input_blocked])::before { background: var(--tb-color-danger); }
+.tbc-status:is([data-state=queued],[data-state=pending])::before { background: var(--tb-color-warning); }
+.tbc-content { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; }
+.tbc-page { width: 100%; max-width: 1480px; min-width: 0; margin-inline: auto; padding: clamp(var(--tb-space-4), 2.6cqw, var(--tb-space-7)) clamp(var(--tb-space-3), 3.1cqw, 42px) var(--tb-space-7); }
+.tbc-pagefill { display: flex; flex-direction: column; height: 100%; min-height: 0; max-width: 100%; padding: var(--tb-space-3) clamp(var(--tb-space-2), 1.9cqw, 22px); }
+.tbc-pagehead { display: flex; flex-wrap: wrap; gap: var(--tb-space-3); justify-content: space-between; align-items: center; margin-bottom: var(--tb-space-5); }
+.tbc-pagehead h1 { margin: 0; }
+.tbc-actions { flex-wrap: wrap; justify-content: flex-end; min-width: 0; }
+.tbc-button { min-height: var(--tb-control); border: var(--tb-border); border-radius: var(--tb-radius-md); padding: 5px 10px; background: var(--surface); font-weight: 570; white-space: nowrap; box-shadow: var(--tb-shadow-1); transition: background-color var(--tb-motion-fast) var(--tb-ease), border-color var(--tb-motion-fast) var(--tb-ease), color var(--tb-motion-fast) var(--tb-ease), box-shadow var(--tb-motion-fast) var(--tb-ease); }
+.tbc-button:not(:disabled):hover,.tbc-button[aria-pressed=true] { background: var(--tint); color: var(--accent-ink); border-color: var(--tb-color-accent-line); }
+.tbc-button:not(:disabled):active { background: #e6e4fc; color: var(--accent-ink); border-color: var(--tb-color-accent-line); box-shadow: inset 0 1px 2px #1721331f; }
+.tbc-button[aria-pressed=true] { box-shadow: inset 0 0 0 1px var(--tb-color-accent-line); }
+.tbc-primary { background: var(--accent); color: #fff !important; border-color: var(--accent); box-shadow: 0 1px 2px #4a3fdc40; }
+.tbc-primary:not(:disabled):hover { background: #3a2fca; border-color: #3a2fca; color: #fff; box-shadow: 0 2px 6px #4a3fdc38; }
+.tbc-primary:not(:disabled):active { background: #3329b8; border-color: #3329b8; box-shadow: inset 0 1px 2px #1c176b4d; }
 .tbc-button.tbc-danger { color: var(--danger); }
-.tbc-button.tbc-danger:not(:disabled):hover { background: #fff5f6; color: var(--danger); border-color: #e6b9c1; }
-.tbc-panel { min-width: 0; border: 1px solid var(--border); border-radius: 11px; background: var(--surface); box-shadow: 0 2px 6px #1c254107; }
-.tbc-sectionhead { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 14px 15px; }
+.tbc-button.tbc-danger:not(:disabled):hover { background: var(--tb-color-danger-tint); color: var(--danger); border-color: var(--tb-color-danger-line); }
+.tbc-panel { min-width: 0; border: var(--tb-border); border-radius: var(--tb-radius-lg); background: var(--surface); box-shadow: var(--tb-shadow-1); }
+.tbc-sectionhead { display: flex; justify-content: space-between; align-items: center; gap: var(--tb-space-3); padding: var(--tb-space-3) var(--tb-space-4); border-bottom: var(--tb-border); }
+.tbc-sectionhead h2 { color: var(--tb-color-ink); }
 .tbc-sectionhead > span { color: var(--muted); font-size: 12px; }
-.tbc-empty { padding: 30px 16px; color: var(--muted); text-align: center; }
-.tbc-notice { color: var(--good); padding: 6px 0; overflow-wrap: anywhere; font-size: 13px; }
-.tbc-notice[data-error=true] { color: var(--danger); }
-.tbc-banner { margin: 12px 24px 0; border-radius: 8px; border: 1px solid #e6b9c1; background: #fff5f6; display: flex; justify-content: space-between; gap: 10px; padding: 6px 10px; }
+.tbc-empty { padding: var(--tb-space-6) var(--tb-space-4); color: var(--muted); text-align: center; line-height: 1.65; overflow-wrap: anywhere; }
+.tbc-notice { color: var(--good); padding: 6px 0; overflow-wrap: anywhere; font-size: var(--tb-text-md); }
+.tbc-notice[data-error=true] { color: var(--danger); font-weight: 590; }
+.tbc-banner { margin: var(--tb-space-3) var(--tb-space-6) 0; border-radius: var(--tb-radius-md); border: var(--tb-border); border-left: 3px solid var(--tb-color-danger); background: var(--tb-color-danger-tint); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--tb-space-2); padding: var(--tb-space-2) var(--tb-space-3); box-shadow: var(--tb-shadow-1); }
+.tbc-banner .tbc-notice { flex: 1 1 220px; min-width: 0; }
 .tbc-id { color: var(--muted); font: 11px/1.5 ui-monospace, "SFMono-Regular", monospace; overflow-wrap: anywhere; }
 .tbc-homehost { height: 100%; }
 .tbc-home { max-width: 1180px; height: 100%; min-height: 420px; display: flex; flex-direction: column; }
-.tbc-chat { display: flex; flex-direction: column; flex: 1; min-height: 0; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
-.tbc-stream { flex: 1; min-height: 100px; overflow: auto; padding: 16px 20px; }
+.tbc-chat { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: var(--surface); border: var(--tb-border); border-radius: var(--tb-radius-lg); overflow: hidden; box-shadow: var(--tb-shadow-1); }
+.tbc-stream { flex: 1; min-width: 0; min-height: 100px; overflow-x: hidden; overflow-y: auto; padding: var(--tb-space-4) var(--tb-space-5); }
 .tbc-stream > .tbc-empty { min-height: 100%; display: grid; place-items: center; }
 .tbc-exchange { display: grid; gap: 10px; margin-bottom: 20px; }
 .tbc-user { justify-self: end; width: fit-content; max-width: 88%; padding: 9px 13px; background: #f0efff; border: 1px solid #e3e1fb; border-radius: 10px 10px 2px 10px; }
@@ -111,7 +170,7 @@
 .tbc-reply .tbc-button { white-space: normal; text-align: left; }
 .tbc-plansteps { margin: 0; padding-left: 19px; }
 .tbc-compose { flex: 0 0 auto; padding: 12px 15px; border-top: 1px solid var(--border); background: var(--paper); }
-.tbc-draftbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 9px; padding: 7px 10px; border: 1px solid #dcc98c; border-radius: 8px; background: #fff9e6; color: #6d5512; font-size: 13px; }
+.tbc-draftbar { display: flex; align-items: center; justify-content: space-between; gap: var(--tb-space-2); flex-wrap: wrap; margin-bottom: 9px; padding: 7px 10px; border: 1px solid #e2d09a; border-radius: var(--tb-radius-md); background: var(--tb-color-warning-tint); color: #6d5512; font-size: var(--tb-text-md); }
 .tbc-draftbar > span { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
 .tbc-draftbar .tbc-actions { flex: 0 0 auto; gap: 6px; }
 .tbc-compose textarea { min-height: 64px; max-height: 180px; }
@@ -122,7 +181,7 @@
 .tbc-composebar .tbc-button { min-height: 36px; }
 .tbc-composebar .tbc-primary { display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
 .tbc-composebar .tbc-primary[aria-busy=true] { cursor: progress; }
-.tbc-spinner { width: 14px; height: 14px; box-sizing: border-box; border: 2px solid #d9d6ff; border-top-color: var(--accent); border-radius: 50%; animation: tbc-spin .7s linear infinite; flex: none; }
+.tbc-spinner { width: 14px; height: 14px; box-sizing: border-box; border: 2px solid var(--tb-color-accent-line); border-top-color: var(--accent); border-radius: 50%; animation: tbc-spin .7s linear infinite; flex: none; }
 .tbc-primary .tbc-spinner { border-color: rgba(255,255,255,.4); border-top-color: #fff; }
 .tbc-pendingline { display: inline-flex; align-items: center; gap: 8px; color: var(--accent-ink); font-weight: 640; }
 @keyframes tbc-spin { to { transform: rotate(360deg); } }
@@ -139,16 +198,17 @@
 .tbc-convohead { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 13px 10px; border-bottom: 1px solid var(--border); background: var(--paper); }
 .tbc-convohead h2 { font-size: 13px; font-weight: 660; }
 .tbc-convohead span { color: var(--muted); font-size: 12px; }
-.tbc-convolist { flex: 1; min-height: 0; overflow: auto; display: grid; gap: 4px; align-content: start; padding: 8px; }
-.tbc-convobtn { display: grid; gap: 3px; width: 100%; padding: 8px 10px; text-align: left; background: var(--surface); border: 1px solid transparent; border-radius: 8px; }
+.tbc-convolist { flex: 1; min-width: 0; min-height: 0; overflow-x: hidden; overflow-y: auto; display: grid; gap: var(--tb-space-1); align-content: start; padding: var(--tb-space-2); }
+.tbc-convobtn { display: grid; gap: 3px; width: 100%; min-width: 0; padding: var(--tb-space-2) 10px; text-align: left; background: var(--surface); border: 1px solid transparent; border-radius: var(--tb-radius-md); transition: background-color var(--tb-motion-fast) var(--tb-ease), border-color var(--tb-motion-fast) var(--tb-ease), box-shadow var(--tb-motion-fast) var(--tb-ease); }
 .tbc-convobtn:hover { background: var(--paper); border-color: var(--border); }
-.tbc-convobtn[aria-pressed=true] { background: var(--tint); border-color: #c9c5f7; }
+.tbc-convobtn:active { background: #eef0f8; border-color: var(--tb-color-border-strong); }
+.tbc-convobtn[aria-pressed=true] { background: var(--tint); border-color: var(--tb-color-accent-line); box-shadow: inset 2px 0 0 var(--tb-color-accent); }
 .tbc-convobtn strong { font-size: 13px; font-weight: 620; line-height: 1.4; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .tbc-convobtn .tbc-rowmeta { font-size: 11px; }
 .tbc-convoheadmeta { display: inline-flex; align-items: center; gap: 6px; }
-.tbc-convoalert { padding: 1px 7px; border: 1px solid #e6b9c1; border-radius: 6px; background: #fff5f6; color: var(--danger); font-size: 11px; font-weight: 650; line-height: 1.5; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.tbc-convobtn[data-attention=true] { border-color: #f0ccd2; background: #fffafb; }
-.tbc-convobtn[data-attention=true]:hover { background: #fff5f6; border-color: #e6b9c1; }
+.tbc-convoalert { padding: 1px 7px; border: 1px solid var(--tb-color-danger-line); border-radius: 6px; background: var(--tb-color-danger-tint); color: var(--danger); font-size: 11px; font-weight: 650; line-height: 1.5; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.tbc-convobtn[data-attention=true] { border-color: var(--tb-color-danger-line); background: var(--tb-color-danger-wash); }
+.tbc-convobtn[data-attention=true]:hover { background: var(--tb-color-danger-tint); border-color: var(--tb-color-danger-line); }
 .tbc-convobtn[data-attention=true] strong { color: var(--danger); }
 .tbc-convoreason { display: block; font-size: 11px; line-height: 1.45; color: var(--danger); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tbc-convoitem { display: grid; gap: 4px; min-width: 0; }
@@ -170,40 +230,84 @@
 .tbc-convometa dt { color: var(--muted); font-size: 11px; font-weight: 620; line-height: 1.35; }
 .tbc-convometa dd { margin: 0; font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; }
 .tbc-convoblock { list-style: none; display: grid; gap: 5px; margin: 6px 0 0; padding: 0; }
-.tbc-convoblockrow { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 7px; width: 100%; padding: 5px 8px; text-align: left; background: #fffafb; border: 1px solid #f0ccd2; border-radius: 7px; }
+.tbc-convoblockrow { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 7px; width: 100%; padding: 5px 8px; text-align: left; background: var(--tb-color-danger-wash); border: 1px solid var(--tb-color-danger-line); border-radius: var(--tb-radius-sm); }
 .tbc-convoblockrow[data-clickable=true] { cursor: pointer; }
-.tbc-convoblockrow[data-clickable=true]:hover { background: #fff5f6; border-color: #e6b9c1; }
+.tbc-convoblockrow[data-clickable=true]:hover { background: var(--tb-color-danger-tint); border-color: var(--tb-color-danger-line); }
 .tbc-convoblockrow strong { font-size: 12px; font-weight: 650; overflow-wrap: anywhere; }
 .tbc-convoblockrow small { min-width: 0; color: var(--danger); font-size: 11px; overflow-wrap: anywhere; }
-.tbc-convoutputs, .tbc-convogoalcheck { margin: 8px 0 0; padding: 7px 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--paper); }
-.tbc-convoutputs h3, .tbc-convogoalcheck h3 { margin: 0; color: var(--muted); font-size: 12px; font-weight: 660; line-height: 1.5; }
-.tbc-convoutputlist { list-style: none; display: grid; gap: 6px; margin: 5px 0 0; padding: 0; }
-.tbc-convoutput { display: grid; gap: 3px; min-width: 0; }
-.tbc-convoutputhead { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 8px; min-width: 0; }
-.tbc-convoutputhead strong { font-size: 12px; font-weight: 650; overflow-wrap: anywhere; }
-.tbc-convofiles { list-style: none; display: grid; gap: 1px; margin: 0; padding: 0; }
-.tbc-convofile { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 1px 8px; min-width: 0; }
+.tbc-convogoalcheck { margin: 8px 0 0; padding: 7px 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--paper); }
+.tbc-convogoalcheck h3 { margin: 0; color: var(--muted); font-size: 12px; font-weight: 660; line-height: 1.5; }
+.tbc-stepdelivery { display: grid; gap: 7px; width: 100%; margin: 8px 0 3px; padding: 9px 10px; border: 1px solid var(--border); border-left: 3px solid var(--tb-color-accent-line); border-radius: var(--tb-radius-md); background: var(--surface); }
+.tbc-stepdeliveryhead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 10px; }
+.tbc-stepdeliveryhead strong { color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: .08em; }
+.tbc-stepresult { color: var(--tb-color-ink-soft); font-size: 12px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tbc-convofiles { list-style: none; display: grid; gap: 4px; margin: 0; padding: 0; }
+.tbc-convofile { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 3px 10px; min-width: 0; padding: 4px 7px; border: 1px solid var(--border); border-radius: var(--tb-radius-sm); background: var(--paper); }
 .tbc-convofilepath { min-width: 0; font: 11px/1.45 ui-monospace, "SFMono-Regular", monospace; overflow-wrap: anywhere; }
+.tbc-filelink { display: inline-flex; min-width: 0; max-width: 100%; min-height: 0; padding: 0; border: 0; border-radius: 3px; background: none; color: var(--text); font: 11px/1.45 ui-monospace, "SFMono-Regular", monospace; text-align: left; overflow-wrap: anywhere; cursor: pointer; text-decoration: underline; text-decoration-color: #0000; text-underline-offset: 2px; }
+.tbc-filelink:hover { color: var(--accent); text-decoration-color: currentColor; }
+.tbc-filelink:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.tbc-filelinks { display: grid; gap: 1px; margin: 4px 0 0; }
+.tbc-filepreview { width: min(100%, 900px); grid-template-rows: auto auto auto minmax(0, 1fr); }
+.tbc-filepreviewhead { display: flex; align-items: flex-start; gap: 8px; }
+.tbc-filepreviewhead > div { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.tbc-filepreviewhead small { color: var(--muted); font-size: 11px; }
+.tbc-filepreviewhead strong { font: 620 13px/1.35 ui-monospace, "SFMono-Regular", monospace; overflow-wrap: anywhere; }
+.tbc-filepreviewmeta { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--muted); }
+.tbc-filepreviewmeta small { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.tbc-filepreviewbody { margin: 0; min-height: 160px; max-height: 66vh; overflow: auto; padding: 10px 12px; background: var(--paper); border: 1px solid var(--border); border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.55 ui-monospace, "SFMono-Regular", monospace; }
 .tbc-convofilesize { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .tbc-convonooutput { color: var(--muted); font-size: 11px; }
 .tbc-convomore { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; }
+.tbc-stepdelivery .tbc-filelink { min-height: 26px; padding-block: 2px; }
+.tbc-outputlinks { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 9px; margin-top: 8px; min-width: 0; }
+.tbc-outputlinks > span { flex: none; color: var(--muted); font-size: 10px; font-weight: 620; }
+.tbc-outputlinklist { display: flex; flex-wrap: wrap; gap: 5px; min-width: 0; }
+.tbc-outputlink { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; min-height: 25px; padding: 2px 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--paper); color: var(--accent-ink); font-size: 11px; line-height: 1.4; text-decoration: none; overflow-wrap: anywhere; }
+.tbc-outputlink[data-kind=feishu] { border-color: var(--tb-color-accent-line); background: var(--tint); }
+.tbc-outputlink:hover { border-color: var(--accent); background: var(--accent-soft); text-decoration: underline; text-underline-offset: 2px; }
+.tbc-outputlink:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.tbc-outputlink > span { flex: none; text-decoration: none; }
+.tbc-finalreply { width: min(95%, 800px); margin-top: 10px; }
+.tbc-convofinal { display: grid; gap: 14px; width: 100%; min-width: 0; padding: 18px; border: 1px solid #cfe2d8; border-left: 4px solid var(--tb-color-success); border-radius: 4px 14px 14px 4px; background: linear-gradient(135deg, var(--tb-color-success-tint), var(--surface) 72%); box-shadow: var(--tb-shadow-2); }
+.tbc-convofinal[data-gate=none] { border-left-color: var(--tb-color-border-strong); background: var(--surface); }
+.tbc-convofinaleyebrow { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; color: var(--good); font: 700 10px/1.4 ui-monospace, "SFMono-Regular", monospace; letter-spacing: .12em; text-transform: uppercase; }
+.tbc-convofinal[data-gate=none] .tbc-convofinaleyebrow { color: var(--muted); }
+.tbc-convofinalhead { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 10px 20px; }
+.tbc-convofinalhead h2 { font: 700 24px/1.25 "Songti SC", "STSong", "Noto Serif CJK SC", serif; letter-spacing: .03em; }
+.tbc-convofinalhead p { margin-top: 5px; color: var(--tb-color-ink-soft); font-size: 13px; }
+.tbc-convofinalcount { display: grid; gap: 1px; text-align: right; }
+.tbc-convofinalcount small { font-size: 10px; letter-spacing: .08em; }
+.tbc-convofinalcount strong { color: var(--good); font: 700 24px/1.2 ui-monospace, "SFMono-Regular", monospace; font-variant-numeric: tabular-nums; }
+.tbc-convofinal[data-gate=none] .tbc-convofinalcount strong { color: var(--muted); }
+.tbc-convofinalmeta { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px 16px; margin: 0; padding: 11px 0; border-block: 1px solid #dce9e2; }
+.tbc-convofinalmeta div { display: grid; gap: 2px; min-width: 0; }
+.tbc-convofinalmeta dt { color: var(--muted); font-size: 11px; }
+.tbc-convofinalmeta dd { margin: 0; font-size: 12px; font-weight: 620; overflow-wrap: anywhere; }
+.tbc-convofinalsummary { display: grid; gap: 5px; padding: 10px 12px; border: 1px solid #dce9e2; border-radius: var(--tb-radius-md); background: #ffffffb8; }
+.tbc-convofinalsummary small { color: var(--good); font-weight: 650; }
+.tbc-convofinalsummary p { color: var(--tb-color-ink-soft); font-size: 13px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tbc-convofinalnote { color: var(--muted); font-size: 11px; }
+.tbc-convofinalfoot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; }
+.tbc-convofinalfoot small { flex: 1 1 240px; color: var(--muted); line-height: 1.5; }
+.tbc-convofinalfoot .tbc-button { min-height: 28px; padding-block: 2px; font-size: 12px; }
 .tbc-convogoalhead { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 8px; }
 .tbc-convogoalhead small { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .tbc-convogoalcheck .tbc-data { padding: 3px 0 0; }
 .tbc-convogoalcheck .tbc-data pre { max-height: 80px; padding: 4px 7px; font-size: 11px; }
 .tbc-convogoalactions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 5px; }
 .tbc-convogoalactions .tbc-button { min-height: 24px; padding: 1px 9px; font-size: 12px; }
-.tbc-convoblockrow[data-level=warning] { background: #fffaf0; border-color: #ecd9a8; }
-.tbc-convoblockrow[data-level=warning] small { color: #8a5a12; }
-.tbc-convoblockrow[data-level=critical] { background: #fff5f6; border-color: #f0ccd2; }
+.tbc-convoblockrow[data-level=warning] { background: var(--tb-color-warning-tint); border-color: var(--tb-color-warning-line); }
+.tbc-convoblockrow[data-level=warning] small { color: var(--tb-color-warning); }
+.tbc-convoblockrow[data-level=critical] { background: var(--tb-color-danger-tint); border-color: var(--tb-color-danger-line); }
 .tbc-timeline { width: 100%; list-style: none; display: grid; gap: 9px; margin: 6px 0 0; padding: 0; }
 .tbc-tl { position: relative; display: grid; grid-template-columns: 11px minmax(0, 1fr); gap: 9px; align-items: start; }
 .tbc-tl:not(:last-child)::before { content: ""; position: absolute; left: 5px; top: 13px; bottom: -9px; width: 1px; background: var(--border); }
 .tbc-tl-dot { width: 11px; height: 11px; margin-top: 3px; border-radius: 50%; background: #c3cad8; box-shadow: inset 0 0 0 2px var(--surface); z-index: 1; }
-.tbc-tl:is([data-state=done],[data-state=review_passed]) .tbc-tl-dot { background: #2c9c61; }
+.tbc-tl:is([data-state=done],[data-state=review_passed]) .tbc-tl-dot { background: var(--tb-color-success); }
 .tbc-tl:is([data-state=running],[data-state=reviewing],[data-state=planning],[data-state=dispatching]) .tbc-tl-dot { background: var(--accent); animation: tbc-pulse 1.4s ease-in-out infinite; }
-.tbc-tl:is([data-state=failed],[data-state=rejected],[data-state=blocked]) .tbc-tl-dot { background: #cf4a62; }
-.tbc-tl:is([data-state=queued],[data-state=pending]) .tbc-tl-dot { background: #aa741d; }
+.tbc-tl:is([data-state=failed],[data-state=rejected],[data-state=blocked]) .tbc-tl-dot { background: var(--tb-color-danger); }
+.tbc-tl:is([data-state=queued],[data-state=pending]) .tbc-tl-dot { background: var(--tb-color-warning); }
 .tbc-tl:is([data-state=waiting]) .tbc-tl-dot { background: transparent; box-shadow: inset 0 0 0 2px #c3cad8; }
 .tbc-tl strong { display: block; font-size: 13px; font-weight: 620; overflow-wrap: anywhere; }
 .tbc-tl small { display: block; overflow-wrap: anywhere; }
@@ -217,20 +321,28 @@
 .tbc-listhead > strong { flex: 1; color: var(--muted); font-size: 12px; font-weight: 620; }
 .tbc-listhead .tbc-button { min-height: 25px; padding: 1px 8px; font-size: 12px; }
 .tbc-search { width: calc(100% - 18px) !important; margin: 7px 9px; }
-.tbc-pipeline-list { flex: 1; min-height: 0; overflow: auto; padding: 0 7px 7px; }
-.tbc-flowrow,.tbc-taskrow { width: 100%; display: grid; gap: 4px; min-width: 0; background: transparent; border: 1px solid transparent; border-radius: 8px; text-align: left; padding: 9px 10px; }
-.tbc-flowrow > strong,.tbc-taskrow > strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
-.tbc-flowrow:hover,.tbc-taskrow:hover { background: var(--paper); }
-.tbc-flowrow[aria-pressed=true],.tbc-taskrow[aria-pressed=true] { background: var(--tint); border-color: #d9d6ff; color: var(--accent-ink); }
+.tbc-pipeline-list { flex: 1; min-height: 0; overflow-x: auto; overflow-y: auto; padding: 0 7px 7px; }
+.tbc-flowrow,.tbc-taskrow { width: 100%; display: grid; gap: 4px; min-width: 0; background: transparent; border: 1px solid transparent; border-radius: var(--tb-radius-md); text-align: left; padding: 9px 10px; transition: background-color var(--tb-motion-fast) var(--tb-ease), border-color var(--tb-motion-fast) var(--tb-ease), box-shadow var(--tb-motion-fast) var(--tb-ease); }
+.tbc-flowrow > strong,.tbc-taskrow > strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--tb-text-md); }
+.tbc-flowrow:hover,.tbc-taskrow:hover { background: var(--paper); border-color: var(--border); }
+.tbc-flowrow:active,.tbc-taskrow:active { background: #edf0f8; border-color: var(--tb-color-border-strong); }
+.tbc-flowrow[aria-pressed=true],.tbc-taskrow[aria-pressed=true] { background: var(--tint); border-color: var(--tb-color-accent-line); color: var(--accent-ink); box-shadow: inset 2px 0 0 var(--tb-color-accent); }
 .tbc-rowmeta { flex-wrap: wrap; }
 .tbc-flowrow .tbc-rowmeta,.tbc-taskrow .tbc-rowmeta { justify-content: space-between; }
 .tbc-progress { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); white-space: nowrap; font-size: 11px; font-variant-numeric: tabular-nums; }
 .tbc-progress progress { width: min(110px, 100%); height: 5px; border: 0; border-radius: 4px; background: #e8eaf2; appearance: none; }
 .tbc-progress progress::-webkit-progress-bar { background: #e5e7f0; border-radius: 4px; }
 .tbc-progress progress::-webkit-progress-value { background: var(--accent); border-radius: 4px; }
+.tbc-progress progress::-moz-progress-bar { background: var(--accent); border-radius: 4px; }
+.tbc-progress[data-state=running] progress::-webkit-progress-value { background: var(--tb-color-info); }
+.tbc-progress[data-state=running] progress::-moz-progress-bar { background: var(--tb-color-info); }
+.tbc-progress[data-state=done] progress::-webkit-progress-value { background: var(--tb-color-success); }
+.tbc-progress[data-state=done] progress::-moz-progress-bar { background: var(--tb-color-success); }
 .tbc-flowrow .tbc-progress progress { flex: 1; width: auto; }
 .tbc-flow-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .tbc-flowpanel { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.tbc-flowdeliveryview { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 0 12px; }
+.tbc-graph[hidden],.tbc-flowdeliveryview[hidden] { display: none; }
 .tbc-flowhead { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; padding: 6px 10px; gap: 4px 10px; }
 .tbc-flowtitle { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .tbc-flowhead h2 { font-size: 14px; overflow-wrap: anywhere; }
@@ -241,22 +353,42 @@
 .tbc-gate > span { font-weight: 650; }
 .tbc-gate[data-state=passed] > span { color: var(--good); }
 .tbc-gate[data-state=failed] > span { color: var(--danger); }
-.tbc-gate[data-state=pending] > span { color: #8a5a12; }
+.tbc-gate[data-state=pending] > span { color: var(--tb-color-warning); }
 .tbc-gate small { min-width: 0; overflow-wrap: anywhere; }
 .tbc-isolation { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin: 0 10px 6px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--paper); font-size: 12px; }
 .tbc-isolation strong { color: var(--muted); font-size: 12px; font-weight: 650; }
 .tbc-isolation > span { font-weight: 650; }
 .tbc-isolation[data-mode=worktree] > span { color: var(--accent-ink); }
 .tbc-isolation small { min-width: 0; overflow-wrap: anywhere; }
-.tbc-mergewarning { display: grid; gap: 3px; margin: 0 10px 6px; padding: 7px 9px; border: 1px solid #e6b9c1; border-left: 3px solid var(--danger); border-radius: 7px; background: #fff5f6; color: var(--danger); font-size: 12px; }
+.tbc-mergewarning { display: grid; gap: 3px; margin: 0 10px 6px; padding: 7px 9px; border: 1px solid var(--tb-color-danger-line); border-left: 3px solid var(--danger); border-radius: 7px; background: var(--tb-color-danger-tint); color: var(--danger); font-size: 12px; }
 .tbc-mergewarning strong { font-size: 13px; font-weight: 720; }
 .tbc-mergewarning p { margin: 0; color: var(--danger); overflow-wrap: anywhere; }
 .tbc-mergewarning ul { list-style: none; display: grid; gap: 2px; margin: 0; padding: 0; font: 11px/1.45 ui-monospace, "SFMono-Regular", monospace; overflow-wrap: anywhere; }
-.tbc-scopehint { display: grid; gap: 3px; margin: 3px 0 0; padding: 8px 9px; border: 1px solid #ecd9a8; border-left: 3px solid #ca9a3a; border-radius: 7px; background: #fffdf6; font-size: 12px; }
+.tbc-scopehint { display: grid; gap: 3px; margin: 3px 0 0; padding: 8px 9px; border: 1px solid var(--tb-color-warning-line); border-left: 3px solid var(--tb-color-warning); border-radius: 7px; background: #fffdf6; font-size: 12px; }
 .tbc-scopehint p { margin: 0; overflow-wrap: anywhere; }
 .tbc-scopehint ul { list-style: none; display: grid; gap: 2px; margin: 0; padding: 0; font: 11px/1.45 ui-monospace, "SFMono-Regular", monospace; overflow-wrap: anywhere; }
 .tbc-flowpanel > .tbc-notice { margin: 0 10px 5px; }
 .tbc-flow-empty { display: grid; align-content: center; min-height: 220px; }
+.tbc-flowdeliveries { flex: none; margin: 0 10px; padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--paper); }
+.tbc-flowdeliverieshead { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 5px 12px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+.tbc-flowdeliverieshead > div { display: grid; gap: 2px; }
+.tbc-flowdeliverieshead small { color: var(--muted); font: 650 10px/1.4 ui-monospace, "SFMono-Regular", monospace; letter-spacing: .1em; }
+.tbc-flowdeliverieshead h2 { font-size: 14px; font-weight: 700; }
+.tbc-flowdeliverieshead > span { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.tbc-flowdeliverylist { list-style: none; display: grid; gap: 0; margin: 0; padding: 0; }
+.tbc-flowdelivery { min-width: 0; padding: 13px 0; border-bottom: 1px solid var(--border); }
+.tbc-flowdelivery:last-child { padding-bottom: 0; border-bottom: 0; }
+.tbc-flowdeliveryhead { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 10px; min-width: 0; }
+.tbc-flowdeliveryindex { flex: none; color: var(--muted); font: 650 11px/1.4 ui-monospace, "SFMono-Regular", monospace; font-variant-numeric: tabular-nums; }
+.tbc-flowdeliverytitle { flex: 1 1 220px; display: grid; gap: 2px; min-width: 0; }
+.tbc-flowdeliverytitle strong { font-size: 13px; overflow-wrap: anywhere; }
+.tbc-flowdeliverytitle small { color: var(--muted); font-size: 10px; overflow-wrap: anywhere; }
+.tbc-flowdeliverystatus { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 3px 8px; }
+.tbc-flowdeliverystatus > small { color: var(--muted); font-size: 10px; white-space: nowrap; }
+.tbc-flowdeliverybody { margin: 8px 0 0 27px; min-width: 0; }
+.tbc-flowdeliverypending { display: block; padding: 7px 0; color: var(--muted); font-size: 11px; }
+.tbc-pipelinefinal { flex: none; width: auto; margin: 10px 10px 12px; }
+@media (max-width: 640px) { .tbc-flowdeliverybody { margin-left: 0; } }
 .tbc-graph { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; border-top: 1px solid var(--border); }
 .tbc-graphbar { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 3px 8px; background: var(--paper); border-bottom: 1px solid var(--border); color: var(--muted); font-size: 11px; }
 .tbc-graphbar > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -274,9 +406,9 @@
 .tbc-arrow { fill: #8e9ab1; }
 .tbc-wires [data-focus=true] .tbc-wire { stroke: #6558ea; stroke-width: 2; }
 .tbc-wires [data-focus=true] .tbc-arrow { fill: #6558ea; }
-.tbc-node { display: grid; grid-template-rows: minmax(0, 1fr) auto; align-items: center; gap: 3px; padding: 9px 10px; border: 1px solid #b8c0d3; border-radius: 8px; background: var(--surface); text-align: left; box-shadow: 0 2px 5px #17213313; }
-.tbc-node[data-graph-focus=true] { border-color: #6458f3; box-shadow: 0 0 0 2px #6458f333, 0 2px 5px #17213313; }
-.tbc-node:focus-visible { outline: 3px solid #493de5; outline-offset: 2px; z-index: 3; }
+.tbc-node { display: grid; grid-template-rows: minmax(0, 1fr) auto; align-items: center; gap: 3px; padding: 9px 10px; border: 1px solid #b8c0d3; border-radius: var(--tb-radius-md); background: var(--surface); text-align: left; box-shadow: var(--tb-shadow-1); transition: background-color var(--tb-motion-fast) var(--tb-ease), border-color var(--tb-motion-fast) var(--tb-ease), box-shadow var(--tb-motion-fast) var(--tb-ease); }
+.tbc-node[data-graph-focus=true] { border-color: var(--tb-color-focus); box-shadow: 0 0 0 2px #6458f333, var(--tb-shadow-1); }
+.tbc-node:focus-visible { outline: 3px solid var(--tb-color-accent); outline-offset: 2px; z-index: 3; }
 .tbc-node strong { font-size: 13px; line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .tbc-node > span { display: flex; align-items: center; justify-content: space-between; gap: 5px; min-width: 0; }
 .tbc-node > span > span { display: inline-flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; }
@@ -289,8 +421,9 @@
 .tbc-node-delta .tbc-delta-del { color: var(--danger); }
 .tbc-node small { font-size: 10px; }
 .tbc-node:hover,.tbc-node[aria-pressed=true] { border-color: var(--accent); background: var(--tint); }
+.tbc-node:active { border-color: var(--tb-color-accent-ink); background: #e5e2fd; box-shadow: inset 0 1px 2px #3127b533; }
 .tbc-stepbody,.tbc-taskbody { padding: 0 15px 14px; }
-.tbc-drawer { position: absolute; z-index: 6; top: 0; right: 0; bottom: 0; width: min(392px, 94%); display: flex; flex-direction: column; min-height: 0; background: var(--surface); border-left: 1px solid var(--border); box-shadow: -22px 0 44px #17213326; animation: tbc-drawer-in .2s ease both; }
+.tbc-drawer { position: absolute; z-index: 6; top: 0; right: 0; bottom: 0; width: min(392px, 94%); display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--surface); border-left: var(--tb-border); box-shadow: var(--tb-shadow-3); animation: tbc-drawer-in var(--tb-motion-base) var(--tb-ease) both; }
 .tbc-drawerhead { display: flex; align-items: flex-start; gap: 8px; padding: 9px 11px; border-bottom: 1px solid var(--border); }
 .tbc-drawerhead > div { flex: 1; min-width: 0; display: grid; gap: 1px; }
 .tbc-drawerhead small { font-size: 11px; }
@@ -331,8 +464,8 @@
 .tbc-reviewhead { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .tbc-reviewhead strong { font-size: 12px; font-weight: 690; }
 .tbc-review { display: grid; gap: 5px; padding: 8px 9px; border: 1px solid var(--border); border-left: 3px solid #c3cad8; border-radius: 7px; background: var(--paper); }
-.tbc-review[data-conclusion=pass] { border-left-color: #4f9d76; background: #f4faf7; }
-.tbc-review[data-conclusion=fail] { border-left-color: #cf4a62; background: #fdf5f6; }
+.tbc-review[data-conclusion=pass] { border-left-color: #4f9d76; background: var(--tb-color-success-tint); }
+.tbc-review[data-conclusion=fail] { border-left-color: var(--tb-color-danger); background: var(--tb-color-danger-tint); }
 .tbc-review[data-state=running] { border-left-color: var(--accent); }
 .tbc-review p { margin: 0; font-size: 12px; overflow-wrap: anywhere; }
 .tbc-evidence { margin: 0; padding-left: 15px; display: grid; gap: 3px; font-size: 12px; line-height: 1.5; }
@@ -343,45 +476,48 @@
 .tbc-reviewtier select { width: auto; min-height: 26px; padding: 1px 6px; font-size: 12px; }
 .tbc-queuebar { position: sticky; top: 0; z-index: 3; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin: 0 0 13px; padding: 10px 0; background: var(--bg); }
 .tbc-queuebar input { width: min(250px, 100%); }
-.tbc-filters { display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 3px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); }
-.tbc-filters .tbc-button { min-height: 27px; padding: 3px 11px; border: 0; background: transparent; color: var(--muted); }
+.tbc-filters { display: inline-flex; flex-wrap: wrap; gap: 2px; max-width: 100%; padding: 3px; border: var(--tb-border); border-radius: var(--tb-radius-md); background: var(--surface); box-shadow: var(--tb-shadow-1); }
+.tbc-filters .tbc-button { min-height: 27px; padding: 3px 11px; border: 0; background: transparent; color: var(--muted); box-shadow: none; }
 .tbc-filters .tbc-button:not(:disabled):hover { background: var(--paper); color: var(--text); }
-.tbc-filters .tbc-button[aria-pressed=true] { background: var(--tint); color: var(--accent-ink); font-weight: 660; }
+.tbc-filters .tbc-button[aria-pressed=true] { background: var(--tint); color: var(--accent-ink); font-weight: 660; box-shadow: inset 0 0 0 1px var(--tb-color-accent-line); }
+.tbc-filters .tbc-button:not(:disabled):active { background: #e6e4fc; color: var(--accent-ink); }
 
 .tbc-configlabel { position: relative; padding-left: 13px; }
-.tbc-configlabel::before { content: ""; position: absolute; left: 0; top: 6px; width: 7px; height: 7px; border-radius: 50%; background: var(--tier-color,#7e8ba2); }
+.tbc-configlabel::before { content: ""; position: absolute; left: 0; top: 6px; width: 7px; height: 7px; border-radius: 50%; background: var(--tier-color,var(--tb-color-muted)); }
 .tbc [data-tier=high] { --tier-color: #cc4f61; }
-.tbc [data-tier=mid] { --tier-color: #5b4ced; }
+.tbc [data-tier=mid] { --tier-color: var(--tb-color-accent); }
 .tbc-count { min-width: 27px; padding: 1px 6px; border-radius: 6px; text-align: center; background: var(--paper); border: 1px solid var(--border); color: var(--muted); font-variant-numeric: tabular-nums; }
 .tbc-worker { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 5px; padding: 6px 13px; background: var(--paper); border-block: 1px solid var(--border); color: var(--muted); font-size: 11px; }
 .tbc-worker > span { display: inline-flex; align-items: center; gap: 5px; }
 .tbc-worker .tbc-button { min-height: 25px; padding: 2px 7px; }
 .tbc-queue-page { max-width: 1440px; }
-.tbc-qstats { display: flex; flex-wrap: wrap; gap: 8px; margin: -2px 0 14px; }
-.tbc-qstat { display: inline-flex; align-items: baseline; gap: 6px; padding: 6px 11px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); box-shadow: 0 1px 2px #1c25410a; }
+.tbc-qstats { display: flex; flex-wrap: wrap; gap: var(--tb-space-2); margin: -2px 0 var(--tb-space-3); min-width: 0; }
+.tbc-qstat { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; padding: 6px 11px; border: var(--tb-border); border-radius: var(--tb-radius-md); background: var(--surface); box-shadow: var(--tb-shadow-1); transition: border-color var(--tb-motion-fast) var(--tb-ease); }
+.tbc-qstat:hover { border-color: var(--tb-color-border-strong); }
 .tbc-qstat b { font-size: 16px; font-weight: 700; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
-.tbc-qstat span { color: var(--muted); font-size: 12px; }
-.tbc-qstat[data-state=pending] b { color: #aa741d; }
+.tbc-qstat span { color: var(--muted); font-size: var(--tb-text-sm); }
+.tbc-qstat[data-state=pending] b { color: var(--tb-color-warning); }
 .tbc-qstat[data-state=running] b { color: var(--accent-ink); }
 .tbc-qstat[data-state=done] b { color: var(--good); }
 .tbc-qstat[data-state=failed] b { color: var(--danger); }
-.tbc-qstat[data-state=needs_input] b { color: #8a5a12; }
+.tbc-qstat[data-state=needs_input] b { color: var(--tb-color-warning); }
 .tbc-qstat[data-state=input_blocked] b { color: var(--danger); }
-.tbc-queuegrid { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(320px, .88fr); gap: 14px; align-items: start; }
-.tbc-queuepanel { overflow: hidden; }
-.tbc-qhead { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 14px 15px 11px; border-bottom: 1px solid var(--border); }
+.tbc-queuegrid { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(320px, .88fr); gap: var(--tb-space-3); align-items: start; min-width: 0; }
+.tbc-queuepanel { overflow: hidden; min-width: 0; }
+.tbc-qhead { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: var(--tb-space-3); padding: var(--tb-space-3) var(--tb-space-4) 11px; border-bottom: var(--tb-border); }
 .tbc-qhead small { display: block; margin-top: 2px; }
 .tbc-qtiers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border-bottom: 1px solid var(--border); background: var(--paper); }
 .tbc-tiercard { min-width: 0; display: grid; gap: 3px; align-content: start; padding: 9px 11px 8px; border-right: 1px solid var(--border); }
 .tbc-tiercard:last-child { border-right: 0; }
 .tbc-tiertop { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
-.tbc-tiertop strong { font-size: 12px; font-weight: 680; color: var(--tier-color, #546178); }
+.tbc-tiertop strong { font-size: 12px; font-weight: 680; color: var(--tier-color, var(--tb-color-muted)); }
 .tbc-tiertop small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
 .tbc-tiercard .tbc-worker { padding: 1px 0 0; border: 0; background: transparent; }
 .tbc-tiercard .tbc-worker .tbc-button { min-height: 22px; padding: 1px 7px; font-size: 11px; }
 .tbc-tiercounts { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .tbc-tasklist { display: grid; gap: 2px; padding: 6px; }
 .tbc-taskrow { position: relative; min-height: 54px; padding: 9px 11px 9px 13px; }
+.tbc-taskrow:focus-visible,.tbc-flowrow:focus-visible,.tbc-convobtn:focus-visible { outline-offset: -2px; }
 .tbc-taskrow::before { content: ""; position: absolute; left: 3px; top: 10px; bottom: 10px; width: 3px; border-radius: 2px; background: transparent; }
 .tbc-taskrow[data-state=running]::before { background: var(--accent); }
 .tbc-taskrow[data-state=pending]::before { background: #e0b256; }
@@ -390,17 +526,17 @@
 .tbc-taskrow .tbc-rowmeta { align-items: center; }
 .tbc-taskrow time { margin-left: auto; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .tbc-taskrow + .tbc-taskrow:not([aria-pressed=true]) { border-top-color: transparent; }
-.tbc-taskrow[data-active=true]:not([aria-pressed=true]) { border-color: #d9d6ff; background: var(--paper); }
+.tbc-taskrow[data-active=true]:not([aria-pressed=true]) { border-color: var(--tb-color-accent-line); background: var(--paper); }
 .tbc-rowtags { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
-.tbc-tag { padding: 0 6px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface); color: var(--muted); font-size: 11px; font-weight: 630; line-height: 17px; }
-.tbc-tag[data-tier=high] { color: #b8384c; border-color: #f0ccd2; background: #fdf4f5; }
+.tbc-tag { padding: 0 6px; border: 1px solid var(--border); border-radius: var(--tb-radius-sm); background: var(--surface); color: var(--muted); font-size: 11px; font-weight: 630; line-height: 17px; }
+.tbc-tag[data-tier=high] { color: #b8384c; border-color: var(--tb-color-danger-line); background: #fdf4f5; }
 .tbc-tag[data-tier=mid] { color: #4b3ed6; border-color: #dcd8fb; background: #f5f4ff; }
 .tbc-checks { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; }
 .tbc-checks label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
 .tbc-checks input[type=checkbox] { width: auto; margin: 0; }
 .tbc-wsbox { display: grid; gap: 8px; }
 .tbc-wschips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.tbc-wschip { display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--border); border-radius: 999px; padding: 2px 8px; background: var(--paper); font-size: 12px; color: var(--text); }
+.tbc-wschip { display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--border); border-radius: var(--tb-radius-pill); padding: 2px 8px; background: var(--paper); font-size: 12px; color: var(--text); }
 .tbc-wschip[data-active=true] { border-color: var(--accent); background: var(--tint); color: var(--accent-ink); font-weight: 600; }
 .tbc-wschip button { border: 0; background: transparent; padding: 0 2px; font-size: 12px; color: inherit; line-height: 1.3; }
 .tbc-wschip .tbc-wsact { color: var(--muted); font-weight: 600; }
@@ -426,35 +562,41 @@
 .tbc-wide { grid-column: 1 / -1; }
 .tbc-configfoot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 2px 0; }
 .tbc-overlay { position: fixed; z-index: 800; inset: 0; }
-.tbc-shade { display: grid; place-items: center; position: fixed; inset: 0; z-index: 1001; padding: 16px; background: #17213362; }
-.tbc-dialog { max-height: 90vh; overflow: auto; width: min(100%, 550px); padding: 18px; display: grid; gap: 12px; }
+.tbc-shade { display: grid; place-items: center; position: fixed; inset: 0; z-index: 1001; padding: var(--tb-space-4); background: #17213362; }
+.tbc-dialog { max-width: 100%; max-height: 90vh; overflow: auto; width: min(100%, 550px); padding: var(--tb-space-5); display: grid; gap: var(--tb-space-3); box-shadow: var(--tb-shadow-2); }
+.tbc-dialog[aria-modal=true]:focus-visible,.tbc-drawer[aria-modal=true]:focus-visible,.tbc-taskdetail[aria-modal=true]:focus-visible { outline: 3px solid var(--tb-color-accent); outline-offset: 3px; }
+.tbc-dialog[aria-modal=true] :focus-visible,.tbc-drawer[aria-modal=true] :focus-visible,.tbc-taskdetail[aria-modal=true] :focus-visible { outline: 3px solid var(--tb-color-accent); outline-offset: 2px; }
 @container (max-width: 760px) {
-  .tbc-header { padding-inline: 15px; gap: 8px; }
+  .tbc-header { padding-inline: var(--tb-space-4); gap: var(--tb-space-2); }
   .tbc-linkstate { display: none; }
-  .tbc-pipeline { grid-template-columns: minmax(170px, 29%) minmax(0, 1fr); gap: 10px; }
-  .tbc-homebody { grid-template-columns: minmax(160px, 200px) minmax(0, 1fr); gap: 10px; }
+  .tbc-page { padding-inline: var(--tb-space-4); }
+  .tbc-pipeline { grid-template-columns: minmax(170px, 29%) minmax(0, 1fr); gap: var(--tb-space-2); }
+  .tbc-homebody { grid-template-columns: minmax(160px, 200px) minmax(0, 1fr); gap: var(--tb-space-2); }
 }
 @container (max-width: 560px) {
-  .tbc-header { grid-template-columns: 1fr auto; }
-  .tbc-nav { grid-column: 1 / -1; grid-row: 2; }
-  .tbc-nav button { flex: 1; }
-  .tbc-tools { grid-column: 2; grid-row: 1; }
-  .tbc-page { padding-top: 18px; }
+  .tbc-header { grid-template-columns: minmax(0, 1fr) auto; padding-inline: var(--tb-space-3); }
+  .tbc-nav { grid-column: 1 / -1; grid-row: 2; min-width: 0; }
+  .tbc-nav button { flex: 1; min-width: 0; padding-inline: var(--tb-space-2); }
+  .tbc-tools { grid-column: 2; grid-row: 1; gap: 6px; }
+  .tbc-page { padding-top: var(--tb-space-4); padding-inline: var(--tb-space-3); }
+  .tbc-pagehead { align-items: flex-start; margin-bottom: var(--tb-space-4); }
   .tbc-homebody { display: flex; flex-direction: column; min-height: 0; }
   .tbc-convo { max-height: 148px; }
-  .tbc-convolist { display: flex; overflow-x: auto; padding: 6px; }
+  .tbc-convolist { display: flex; overflow-x: auto; padding: var(--tb-space-2); }
   .tbc-convoitem { min-width: 168px; }
   .tbc-convobtn { min-width: 168px; }
   .tbc-convobtn strong { -webkit-line-clamp: 1; }
-  .tbc-pagefill { height: auto; }
+  .tbc-pagefill { height: auto; padding-inline: var(--tb-space-2); }
   .tbc-pipeline { flex: initial; display: flex; flex-direction: column; align-items: stretch; }
   .tbc-pipeline-list { display: flex; flex: initial; max-height: 155px; overflow-x: auto; }
   .tbc-flowrow { min-width: 155px; }
   .tbc-stepdata,.tbc-configfields,.tbc-configrow { grid-template-columns: minmax(0, 1fr); }
-  .tbc-configrow { gap: 10px; }
+  .tbc-configrow { gap: var(--tb-space-2); padding: var(--tb-space-3); }
+  .tbc-queuebar { position: static; margin-bottom: var(--tb-space-2); }
   .tbc-queuebar input { width: 100%; }
   .tbc-filters .tbc-button { padding-inline: 7px; }
-  .tbc-banner { margin-inline: 12px; }
+  .tbc-banner { margin-inline: var(--tb-space-3); }
+  .tbc-qhead { padding-inline: var(--tb-space-3); }
 }
 @container (max-width: 940px) {
   .tbc-queuegrid { grid-template-columns: minmax(0, 1fr); }
@@ -462,15 +604,71 @@
 }
 @container (max-width: 660px) {
   .tbc-viewport { min-height: 400px; }
-  .tbc-drawer { top: auto; left: 0; width: auto; max-height: 72%; border-left: 0; border-top: 1px solid var(--border); border-radius: 12px 12px 0 0; animation-name: tbc-drawer-up; }
-  .tbc-queuebar { gap: 8px; }
+  .tbc-drawer { top: auto; left: 0; width: auto; max-height: 72%; border-left: 0; border-top: var(--tb-border); border-radius: var(--tb-radius-lg) var(--tb-radius-lg) 0 0; animation-name: tbc-drawer-up; }
+  .tbc-queuebar { gap: var(--tb-space-2); }
   .tbc-qstats { gap: 6px; }
   .tbc-qtiers { grid-template-columns: minmax(0, 1fr); }
-  .tbc-tiercard { border-right: 0; border-bottom: 1px solid var(--border); }
+  .tbc-tiercard { border-right: 0; border-bottom: var(--tb-border); }
   .tbc-tiercard:last-child { border-bottom: 0; }
   .tbc-filters { display: flex; width: 100%; }
   .tbc-filters .tbc-button { flex: 1; }
   .tbc-taskrow time { margin-left: 0; }
+  .tbc-queuegrid > .tbc-taskdetail { inset: auto var(--tb-space-2) var(--tb-space-2); border-radius: var(--tb-radius-lg); }
+}
+/* Compact phones (360px): the header, filters and composer wrap instead of
+   widening the page. Only the graph viewport and the marked horizontal list
+   remain scrollable on the x-axis. */
+@container (max-width: 380px) {
+  .tbc-header { padding: var(--tb-space-2) var(--tb-space-3); gap: 6px; }
+  .tbc-brand { gap: 7px; }
+  .tbc-brand strong { font-size: 14px; }
+  .tbc-nav { gap: 2px; }
+  .tbc-nav button { padding: 7px 6px; font-size: var(--tb-text-sm); }
+  .tbc-tools { gap: var(--tb-space-1); }
+  .tbc-tools .tbc-button { min-width: 30px; padding-inline: 6px; }
+  .tbc-refreshstate { max-width: min(132px, 38cqw); }
+  .tbc-page { padding: var(--tb-space-4) var(--tb-space-3) var(--tb-space-6); }
+  .tbc-pagehead { gap: var(--tb-space-2); }
+  .tbc-pagehead h1 { font-size: 22px; }
+  .tbc-pagehead .tbc-actions { width: 100%; justify-content: flex-start; }
+  .tbc-pagehead .tbc-actions .tbc-button { flex: 1 1 auto; }
+  .tbc-qstats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tbc-qstat { justify-content: space-between; padding-inline: var(--tb-space-2); }
+  .tbc-filters .tbc-button { flex: 1 1 calc(50% - 2px); padding-inline: 5px; }
+  .tbc-composebar { flex-wrap: wrap; }
+  .tbc-composebar .tbc-button { flex: 1 0 100%; }
+  .tbc-compose { padding-inline: var(--tb-space-3); }
+  .tbc-draftbar { padding: var(--tb-space-2); }
+  .tbc-dialog { padding: var(--tb-space-3); }
+  .tbc-qhead { gap: var(--tb-space-2); }
+  .tbc-sectionhead { padding: var(--tb-space-3); }
+  .tbc-taskdetail { inset: auto 6px 6px; }
+  .tbc-checks { gap: var(--tb-space-2); }
+  .tbc-configfoot { align-items: flex-start; flex-direction: column; }
+}
+/* Wide desktop (1280px): extra breathing room, never a wider content column
+   than the viewport permits. */
+@container (min-width: 1200px) {
+  .tbc-homebody { grid-template-columns: minmax(232px, 272px) minmax(0, 1fr); gap: var(--tb-space-4); }
+  .tbc-queuegrid { grid-template-columns: minmax(0, 1.65fr) minmax(360px, .9fr); }
+  .tbc-page { padding-inline: clamp(var(--tb-space-5), 3.1cqw, 42px); }
+}
+/* Coarse pointers get comfortable hit areas on primary controls and rows;
+   dense inline actions keep their compact 24-28px rhythm. */
+@media (pointer: coarse) {
+  .tbc-header .tbc-button,.tbc-pagehead .tbc-button,.tbc-composebar .tbc-button,.tbc-dialog .tbc-button,.tbc-qhead .tbc-button,.tbc-filters .tbc-button { min-height: var(--tb-touch); }
+  .tbc-nav button { min-height: 40px; }
+  .tbc-flowrow,.tbc-taskrow,.tbc-convobtn,.tbc-convoitem { min-height: var(--tb-touch); }
+  .tbc-wschip { min-height: 36px; }
+}
+/* Motion is opt-in feedback only: colour, border and shadow, never geometry.
+   The reduce block fully disables transitions, animations and smooth scroll. */
+@media (prefers-reduced-motion: reduce) {
+  .tbc, .tbc *, .tbc *::before, .tbc *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
 }
 `;
   const DONE = new Set(["done", "failed", "canceled", "input_blocked"]);
@@ -579,16 +777,21 @@
     ],
   };
 
-  function consoleApiPath(action, body, id) {
+  function consoleApiPath(action, body, id, params) {
     const query = new URLSearchParams({ action });
     if (id) query.set("id", id);
+    if (params && typeof params === "object") {
+      for (const [key, value] of Object.entries(params)) {
+        if (value != null && String(value)) query.set(key, String(value));
+      }
+    }
     // plan_submit may carry base64 attachments. The larger limit is selected by
     // the query; an unmarked POST is rejected at 1MB before the action is read.
     return !body || action === "plan_submit" ? "/api/tb-console?" + query : "/api/tb-console";
   }
 
-  async function request(action, { body, id, signal } = {}) {
-    const response = await fetch(consoleApiPath(action, body, id), {
+  async function request(action, { body, id, params, signal } = {}) {
+    const response = await fetch(consoleApiPath(action, body, id, params), {
       credentials: "same-origin", signal,
       ...body && { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, ...body }) },
     });
@@ -654,6 +857,87 @@
     const top = Number(element.scrollTop);
     const left = Number(element.scrollLeft);
     return { top: Number.isFinite(top) ? top : 0, left: Number.isFinite(left) ? left : 0 };
+  }
+
+  // Accessible layers share one focus contract. The filter and tab math stay
+  // pure; the hook below only wires them to the DOM. Non-modal panels never
+  // activate the hook, so their background remains interactive.
+  const MODAL_FOCUSABLE_SELECTOR = [
+    "a[href]", "button", "input", "select", "textarea", "summary",
+    "[tabindex]", "[contenteditable=true]",
+  ].join(",");
+  const MODAL_LAYERS = [];
+
+  function modalAttribute(element, name) {
+    return element && typeof element.getAttribute === "function" ? element.getAttribute(name) : null;
+  }
+
+  // Hidden, inert, disabled, aria-hidden and tabindex=-1 nodes are removed from
+  // the tab cycle. The order is the browser's document order, not a sort.
+  function modalFocusableFilter(elements) {
+    const result = [];
+    const source = elements && typeof elements.length === "number" ? elements : [];
+    for (let index = 0; index < source.length; index += 1) {
+      const element = source[index];
+      if (!element || element.disabled === true || element.hidden === true) continue;
+      if (modalAttribute(element, "aria-hidden") === "true" || modalAttribute(element, "aria-disabled") === "true") continue;
+      if (modalAttribute(element, "inert") !== null) continue;
+      const tabindex = modalAttribute(element, "tabindex");
+      if (tabindex !== null && Number(tabindex) < 0) continue;
+      const type = String(modalAttribute(element, "type") || element.type || "").toLowerCase();
+      if (String(element.tagName || element.nodeName || "").toUpperCase() === "INPUT" && type === "hidden") continue;
+      if (element.style && (element.style.display === "none" || element.style.visibility === "hidden")) continue;
+      if (typeof element.closest === "function" && element.closest("[hidden], [aria-hidden=true], [inert]")) continue;
+      if (typeof element.getClientRects === "function" && element.getClientRects().length === 0) continue;
+      result.push(element);
+    }
+    return result;
+  }
+
+  function modalFocusableElements(root) {
+    if (!root || typeof root.querySelectorAll !== "function") return [];
+    try { return modalFocusableFilter(root.querySelectorAll(MODAL_FOCUSABLE_SELECTOR)); }
+    catch { return []; }
+  }
+
+  // Tab moves forward and Shift+Tab moves backward. At either end the first or
+  // last node is reused; a focus that escaped the layer is pulled back in.
+  function modalTabTarget(elements, active, shift) {
+    const focusable = Array.isArray(elements) ? elements.filter(Boolean) : [];
+    if (!focusable.length) return { target: null, index: -1, wrap: true };
+    const current = focusable.indexOf(active);
+    if (current < 0) {
+      const index = shift ? focusable.length - 1 : 0;
+      return { target: focusable[index], index, wrap: true };
+    }
+    const next = current + (shift ? -1 : 1);
+    if (next < 0) return { target: focusable[focusable.length - 1], index: focusable.length - 1, wrap: true };
+    if (next >= focusable.length) return { target: focusable[0], index: 0, wrap: true };
+    return { target: focusable[next], index: next, wrap: false };
+  }
+
+  function modalInitialFocus(root, preferred) {
+    if (!root) return null;
+    if (preferred && typeof preferred === "string" && typeof root.querySelector === "function") {
+      let candidate = null;
+      try { candidate = root.querySelector(preferred); } catch { candidate = null; }
+      if (candidate && modalFocusableFilter([candidate]).length) return candidate;
+    }
+    return modalFocusableElements(root)[0] || root;
+  }
+
+  // Restore only to a still-connected node. Focus errors are swallowed so an
+  // embedded host cannot break closing.
+  function modalRestoreFocus(target) {
+    if (!target || typeof target.focus !== "function" || target.isConnected === false) return false;
+    try { target.focus({ preventScroll: true }); return true; }
+    catch { return false; }
+  }
+
+  // Submission and other pending work keep Escape inert, matching the disabled
+  // cancel buttons and guarded shade clicks.
+  function modalEscapeAllowed(pending) {
+    return pending !== true;
   }
 
   // Queue browsing keeps exactly one active row. Filtering, keyboard movement,
@@ -1342,6 +1626,105 @@
     }
     if (style.textContent !== STYLES) style.textContent = STYLES;
 
+    // Modal layers trap Tab while active, close on Escape only when pending
+    // work permits it, and hand focus back to the trigger on exit. The same
+    // hook is used by both dialogs and the step drawer so their behavior stays
+    // identical. A non-modal detail panel passes active=false.
+    function useModalFocus(containerRef, active, options = {}) {
+      const optionsRef = useRef(options);
+      if (active) optionsRef.current = options;
+      useEffect(() => {
+        if (!active) return undefined;
+        const layer = { container: containerRef.current, previous: null };
+        if (typeof document !== "undefined") {
+          const activeElement = document.activeElement;
+          layer.previous = activeElement && activeElement !== document.body && activeElement !== document.documentElement
+            ? activeElement : null;
+        }
+        MODAL_LAYERS.push(layer);
+        let frame = 0;
+        const focusInitial = () => {
+          modalRestoreFocus(modalInitialFocus(containerRef.current, optionsRef.current.initialFocus));
+        };
+        if (typeof window.requestAnimationFrame === "function") frame = window.requestAnimationFrame(focusInitial);
+        else frame = window.setTimeout(focusInitial, 0);
+        const handleKey = (event) => {
+          if (!event || event.defaultPrevented || event.isComposing) return;
+          if (MODAL_LAYERS[MODAL_LAYERS.length - 1] !== layer) return;
+          const settings = optionsRef.current;
+          if (event.key === "Tab") {
+            const focusable = modalFocusableElements(containerRef.current);
+            const current = document.activeElement;
+            const next = modalTabTarget(focusable, current, Boolean(event.shiftKey));
+            if (!next.target || !next.wrap) return;
+            event.preventDefault();
+            modalRestoreFocus(next.target);
+            return;
+          }
+          if (event.key !== "Escape" || settings.handleEscape === false) return;
+          event.preventDefault();
+          if (!modalEscapeAllowed(settings.pending)) return;
+          if (typeof settings.onClose === "function") settings.onClose();
+        };
+        document.addEventListener("keydown", handleKey, true);
+        return () => {
+          const index = MODAL_LAYERS.indexOf(layer);
+          if (index >= 0) MODAL_LAYERS.splice(index, 1);
+          document.removeEventListener("keydown", handleKey, true);
+          if (frame) {
+            if (typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(frame);
+            else window.clearTimeout(frame);
+          }
+          // Do not steal focus from a new page or another modal. Only restore
+          // when focus is still inside this layer or has already fallen away.
+          const current = document.activeElement;
+          const lost = !current || current === document.body || current === document.documentElement
+            || (layer.container && layer.container.contains(current));
+          if (!lost) return;
+          const explicit = typeof optionsRef.current.returnFocus === "function"
+            ? optionsRef.current.returnFocus() : optionsRef.current.returnFocus;
+          modalRestoreFocus(explicit || layer.previous);
+        };
+      }, [active]);
+    }
+
+    // The 940px breakpoint is the same one that pins the task detail to the
+    // bottom of the console in CSS. Measure the console container rather than
+    // the viewport so an embedded narrow panel also becomes modal.
+    const NARROW_LAYER_QUERY = "(max-width: 940px)";
+    const NARROW_LAYER_WIDTH = 940;
+    function useNarrowPanel(ref) {
+      const [narrow, setNarrow] = useState(() => {
+        try {
+          return typeof window !== "undefined" && typeof window.matchMedia === "function"
+            ? window.matchMedia(NARROW_LAYER_QUERY).matches : false;
+        } catch { return false; }
+      });
+      useEffect(() => {
+        const panel = ref.current;
+        const root = panel && typeof panel.closest === "function" ? panel.closest(".tbc") : null;
+        let observer = null;
+        const measure = () => {
+          const width = root && Number.isFinite(root.clientWidth) && root.clientWidth > 0
+            ? root.clientWidth
+            : (typeof window !== "undefined" ? window.innerWidth : 0);
+          setNarrow(width > 0 && width <= NARROW_LAYER_WIDTH);
+        };
+        measure();
+        if (root && typeof ResizeObserver === "function") {
+          observer = new ResizeObserver(measure);
+          observer.observe(root);
+        } else if (typeof window !== "undefined") {
+          window.addEventListener("resize", measure);
+        }
+        return () => {
+          if (observer) observer.disconnect();
+          if (typeof window !== "undefined") window.removeEventListener("resize", measure);
+        };
+      }, [ref]);
+      return narrow;
+    }
+
     function Button({ children, primary, className = "", ...props }) {
       return h("button", { type: "button", ...props, className: "tbc-button " + (primary ? "tbc-primary " : "") + className }, children);
     }
@@ -1377,7 +1760,7 @@
     }
     function Progress({ pipeline }) {
       const { done, allowedFailures, finished, total, percent } = pipelineStats(pipeline);
-      return h("span", { className: "tbc-progress" }, h("progress", {
+      return h("span", { className: "tbc-progress", "data-state": pipeline.status || "" }, h("progress", {
         max: total || 1, value: finished, "aria-label": "整体进度", title: percent + "%",
       }), h("span", null, done + " / " + total, allowedFailures ? " · " + allowedFailures + " 项失败不阻塞" : ""));
     }
@@ -1420,6 +1803,79 @@
       if (value == null || value === "") return null;
       return h("div", { className: "tbc-data" }, h("span", null, label),
         h("pre", null, typeof value === "string" ? value : JSON.stringify(value, null, 2)));
+    }
+    function humanSize(value) {
+      const size = Number(value);
+      if (!Number.isFinite(size) || size <= 0) return "0 B";
+      if (size < 1024) return size + " B";
+      if (size < 1024 * 1024) return (size / 1024).toFixed(1) + " KB";
+      return (size / (1024 * 1024)).toFixed(1) + " MB";
+    }
+    function previewText(data) {
+      const content = typeof data?.content === "string" ? data.content : "";
+      const trimmed = content.trim();
+      if (!trimmed || !(trimmed.startsWith("{") || trimmed.startsWith("["))) return content;
+      try {
+        return JSON.stringify(JSON.parse(content), null, 2);
+      } catch {
+        // A truncated JSON body cannot parse; show it exactly as stored.
+        return content;
+      }
+    }
+    function FileLink({ path, onClick }) {
+      return h("button", { type: "button", className: "tbc-filelink", title: "查看内容：" + path,
+        onClick }, path);
+    }
+    function FilePreview({ taskId, path: filePath, hostArtifact = false, close }) {
+      const panel = useRef(null);
+      const [data, setData] = useState(null);
+      const [error, setError] = useState("");
+      const [loading, setLoading] = useState(true);
+      useModalFocus(panel, true, { onClose: close });
+      useEffect(() => {
+        const controller = new AbortController();
+        setData(null);
+        setError("");
+        setLoading(true);
+        const params = hostArtifact
+          ? { path: filePath, host_artifact: true }
+          : { path: filePath };
+        request("file", { id: taskId, params, signal: controller.signal })
+          .then((next) => {
+            if (controller.signal.aborted) return;
+            setData(next);
+            setError("");
+          }, (failure) => {
+            if (!controller.signal.aborted) setError(failure.message);
+          })
+          .finally(() => {
+            if (!controller.signal.aborted) setLoading(false);
+          });
+        return () => controller.abort();
+      }, [taskId, filePath, hostArtifact]);
+      const content = previewText(data);
+      const lines = content ? content.split("\n").length : 0;
+      const previewError = error && error.includes("未知 action: file")
+        ? error + " 请重启或重载 DSH 中的 TB 控制台插件，再刷新本页。" : error;
+      return h("div", { className: "tbc-shade", onClick: (event) => {
+        if (event.target === event.currentTarget) close();
+      } },
+        h("div", { className: "tbc-dialog tbc-panel tbc-filepreview", ref: panel, tabIndex: -1,
+          role: "dialog", "aria-modal": true, "aria-labelledby": "tbc-filepreview-title" },
+          h("div", { className: "tbc-filepreviewhead" },
+            h("div", null, h("small", null, "产物内容"),
+              h("strong", { id: "tbc-filepreview-title", title: filePath }, filePath)),
+            h(Button, { onClick: close, "aria-label": "关闭产物内容" }, "×")),
+          h("div", { className: "tbc-filepreviewmeta" },
+            h("small", null, data ? humanSize(data.size) : loading ? "读取中…" : ""),
+            content && h("small", null, lines + " 行"),
+            data?.truncated && h("small", null, "仅显示前 256 KB")),
+          h(Notice, { error: true }, previewError),
+          loading && !data
+            ? h("p", { className: "tbc-taskempty" }, "正在读取文件…")
+            : data?.binary
+              ? h("p", { className: "tbc-taskempty" }, "二进制文件，无法以文本预览。")
+              : data ? h("pre", { className: "tbc-filepreviewbody" }, content || "（空文件）") : null));
     }
     function ChangeBadge({ step }) {
       const changes = stepChanges(step);
@@ -1544,17 +2000,128 @@
         }));
     }
 
-    function planOutputView(progress, limit = 6) {
+    function planOutputText(value) {
+      return typeof value === "string" ? value.trim() : "";
+    }
+
+    function planArtifactFile(value) {
+      const text = planOutputText(value);
+      const marker = "（完整上游产物已落盘";
+      const index = text.indexOf(marker);
+      if (index < 0) return null;
+      const path = text.slice(0, index).trim();
+      if (!path || path.includes("\n") || !path.endsWith(".txt")) return null;
+      return { path, size: 0, artifact_ref: true };
+    }
+
+    // Link only explicit HTTP(S) destinations already present in public output.
+    // Never synthesize a Feishu record URL from an app/table/record identifier.
+    function planOutputLinks(item) {
+      const source = item && typeof item === "object" ? item : {};
+      const candidates = [];
+      const roots = [source, source.result, source.output];
+      roots.filter((root) => root && typeof root === "object").forEach((root) => {
+        ["links", "external_links"].forEach((key) => {
+          const values = Array.isArray(root[key]) ? root[key] : [];
+          values.forEach((value) => {
+            if (typeof value === "string") candidates.push(value);
+            else if (value && typeof value === "object") candidates.push(value.url || value.href || "");
+          });
+        });
+        ["url", "href", "link", "record_url", "source_url", "artifact", "summary", "prompt", "text"]
+          .forEach((key) => { if (typeof root[key] === "string") candidates.push(root[key]); });
+      });
+      const found = [];
+      const seen = new Set();
+      candidates.forEach((candidate) => {
+        const matches = candidate.match(/https?:\/\/[^\s<>"'，。；：！？、）】》]+/gi) || [];
+        matches.forEach((match) => {
+          const raw = match.replace(/[.,;:!?)\]\}]+$/g, "");
+          try {
+            const url = new URL(raw);
+            if (!["http:", "https:"].includes(url.protocol) || !url.hostname || url.username || url.password) return;
+            const href = url.href;
+            if (seen.has(href)) return;
+            seen.add(href);
+            const hostname = url.hostname.replace(/^www\./, "");
+            const feishu = /(^|\.)(feishu\.cn|larksuite\.com)$/.test(hostname);
+            found.push({
+              url: href,
+              kind: feishu ? "feishu" : "web",
+              label: (feishu ? "打开飞书 · " : "") + hostname,
+            });
+          } catch { /* Incomplete or malformed URLs remain plain result text. */ }
+        });
+      });
+      return found;
+    }
+
+    // The full Pipeline is authoritative. progress.outputs is a bounded
+    // compatibility fallback, so older responses never truncate the visible
+    // per-step conversation to the old six-item aggregate.
+    function planStepOutputs(pipeline, progress) {
       const raw = progress && Array.isArray(progress.outputs) ? progress.outputs : [];
-      const entries = raw.filter((item) => item && typeof item === "object");
-      const max = Number.isFinite(Number(limit)) ? Math.max(0, Math.floor(Number(limit))) : 6;
-      const items = entries.slice(0, max).map((item, index) => ({
-        key: String(item.step_id || index),
-        title: String(item.title || item.step_id || "").trim() || "未命名步骤",
-        files: planOutputFiles(item.files),
-        changes: planOutputChanges(item.changes),
-      }));
-      return { items, total: entries.length, remaining: Math.max(0, entries.length - items.length) };
+      const fallback = new Map(raw
+        .filter((item) => item && typeof item === "object")
+        .map((item) => [String(item.step_id || ""), item]));
+      const steps = Array.isArray(pipeline?.steps)
+        ? pipeline.steps.filter((item) => item && typeof item === "object") : [];
+      const source = steps.length ? steps : raw.filter((item) => item && typeof item === "object");
+      return source.map((entry, index) => {
+        const key = String(entry.id || entry.step_id || index);
+        const previous = fallback.get(key) || {};
+        const artifact = planOutputText(typeof entry.artifact === "string" ? entry.artifact : previous.artifact);
+        const files = planOutputFiles(Array.isArray(entry.files) ? entry.files : previous.files);
+        const artifactFile = planArtifactFile(artifact);
+        if (artifactFile && !files.some((file) => file.path === artifactFile.path)) files.push(artifactFile);
+        return {
+          ...previous,
+          ...entry,
+          key,
+          title: String(entry.title || previous.title || key).trim() || "未命名步骤",
+          status: String(entry.status || "done"),
+          files,
+          changes: planOutputChanges(entry.changes ?? previous.changes),
+          artifact,
+        };
+      });
+    }
+
+    function planFinalView(pipeline, items) {
+      if (!pipeline || pipeline.status !== "done") return { visible: false };
+      const steps = Array.isArray(pipeline.steps)
+        ? pipeline.steps.filter((item) => item && typeof item === "object") : [];
+      const allowedFailure = (step) => step.allow_failure === true
+        && ["failed", "rejected", "canceled"].includes(step.status);
+      if (steps.some((step) => step.status !== "done" && !allowedFailure(step))) return { visible: false };
+      const gate = pipeline.gate && typeof pipeline.gate === "object" ? pipeline.gate : null;
+      const hasAccept = Boolean(pipeline.accept && typeof pipeline.accept === "object");
+      if (hasAccept && !gate) return { visible: false };
+      // Never turn a running, failed or unknown gate into a success message.
+      if (gate && gate.status !== "passed") return { visible: false };
+      const outputs = Array.isArray(items) ? items : [];
+      const summaries = outputs.filter((item) => item.status === "done" && item.artifact);
+      const latest = summaries.length ? summaries[summaries.length - 1] : null;
+      const links = new Map();
+      outputs.filter((item) => item.status === "done").forEach((item) => {
+        planOutputLinks(item).forEach((link) => { if (!links.has(link.url)) links.set(link.url, link); });
+      });
+      const gatePassed = gate?.status === "passed";
+      return {
+        visible: true,
+        gatePassed,
+        headline: gatePassed ? "流水线执行完成，收尾验收通过" : "流水线执行完成",
+        gateLabel: gatePassed ? "收尾验收通过" : "未配置收尾验收",
+        done: steps.length ? steps.filter((step) => step.status === "done").length
+          : outputs.filter((item) => item.status === "done").length,
+        total: steps.length || outputs.length,
+        fileCount: outputs.reduce((count, item) => count + (item.status === "done" && Array.isArray(item.files) ? item.files.length : 0), 0),
+        allowedFailures: steps.filter(allowedFailure).length,
+        summary: latest ? latest.artifact : "",
+        summaryTitle: latest ? latest.title : "",
+        links: [...links.values()],
+        finishedAt: gate?.at || pipeline.updated_at || "",
+      };
     }
 
     function planDriftView(progress) {
@@ -1568,6 +2135,90 @@
       const goalCheck = drift && drift.goal_check && typeof drift.goal_check === "object"
         ? drift.goal_check : null;
       return { signals, goalCheck };
+    }
+
+    function ExternalLinks({ links }) {
+      const items = Array.isArray(links) ? links.filter((link) => link && typeof link.url === "string") : [];
+      if (!items.length) return null;
+      return h("div", { className: "tbc-outputlinks" },
+        h("span", null, "相关链接"),
+        h("div", { className: "tbc-outputlinklist" },
+          items.map((link) => h("a", {
+            key: link.url,
+            className: "tbc-outputlink",
+            "data-kind": link.kind || "web",
+            href: link.url,
+            target: "_blank",
+            rel: "noopener noreferrer",
+            title: link.url,
+            "aria-label": link.label + "（新标签页打开）",
+          }, link.label, h("span", { "aria-hidden": true }, "↗")))));
+    }
+
+    function StepDelivery({ item, taskId, onPreview }) {
+      if (!item) return null;
+      const files = Array.isArray(item.files) ? item.files : [];
+      if (item.status !== "done" && !item.artifact && files.length === 0) return null;
+      const owner = String(taskId || "").trim();
+      const changes = planOutputChanges(item.changes);
+      const hasChanges = changes.added + changes.modified + changes.deleted > 0;
+      const title = item.title || item.key || "本步骤";
+      const links = planOutputLinks(item);
+      return h("section", { className: "tbc-stepdelivery", "aria-label": title + " 的交付产物" },
+        h("div", { className: "tbc-stepdeliveryhead" },
+          h("strong", null, "本步交付"),
+          hasChanges && h("small", { className: "tbc-node-delta",
+            title: "新增 " + changes.added + "，修改 " + changes.modified + "，删除 " + changes.deleted },
+          h("span", { className: "tbc-delta-add" }, "+" + changes.added),
+          h("span", { className: "tbc-delta-mod" }, "~" + changes.modified),
+          h("span", { className: "tbc-delta-del" }, "-" + changes.deleted))),
+        h(ExternalLinks, { links }),
+        files.length > 0
+          ? h("ul", { className: "tbc-convofiles", "aria-label": title + " 的交付文件" },
+            files.map((file, index) => h("li", { key: item.key + ":" + index + ":" + file.path, className: "tbc-convofile" },
+              owner && typeof onPreview === "function"
+                ? h(FileLink, { path: file.path, onClick: () => onPreview(file.path, Boolean(file.artifact_ref)) })
+                : h("span", { className: "tbc-convofilepath", title: file.path }, file.path),
+              h("small", { className: "tbc-convofilesize" }, file.artifact_ref ? "Host 落盘产物" : humanSize(file.size)))))
+          : item.artifact
+            ? h("p", { className: "tbc-stepresult" }, item.artifact)
+            : h("small", { className: "tbc-convonooutput" }, "本步没有单独交付文件"));
+    }
+
+    function FinalOutcomeCard({ view, elapsed = "", openDetails = null, titleId = "tbc-final-title", className = "" }) {
+      if (!view || !view.visible) return null;
+      const finalMeta = (label, value) => h("div", { key: label },
+        h("dt", null, label), h("dd", null, value || "—"));
+      return h("section", {
+        className: "tbc-convofinal" + (className ? " " + className : ""),
+        "data-gate": view.gatePassed ? "passed" : "none",
+        "aria-labelledby": titleId,
+      },
+        h("div", { className: "tbc-convofinaleyebrow" },
+          h("span", null, "DELIVERY"), h("span", null, "TB · 最终回执")),
+        h("div", { className: "tbc-convofinalhead" },
+          h("div", null,
+            h("h2", { id: titleId }, "最终成果"),
+            h("p", null, view.headline)),
+          h("div", { className: "tbc-convofinalcount" },
+            h("small", null, "完成步骤"),
+            h("strong", null, view.done + " / " + view.total))),
+        h("dl", { className: "tbc-convofinalmeta" },
+          finalMeta("交付文件", view.fileCount + " 个"),
+          finalMeta("验收", view.gateLabel),
+          finalMeta("完成时间", formatDate(view.finishedAt)),
+          elapsed && finalMeta("总用时", elapsed)),
+        view.allowedFailures > 0 && h("small", { className: "tbc-convofinalnote" },
+          "含 " + view.allowedFailures + " 个允许失败步骤，未计入完成步骤数"),
+        view.summary && h("div", { className: "tbc-convofinalsummary" },
+          h("small", null, "结果摘要 · " + view.summaryTitle),
+          h("p", null, view.summary)),
+        h(ExternalLinks, { links: view.links }),
+        h("div", { className: "tbc-convofinalfoot" },
+          view.fileCount > 0
+            ? h("small", null, "交付文件已分列在上方对应步骤下，点击文件名即可预览。")
+            : h("small", null, "本流水线没有单独声明交付文件。"),
+          typeof openDetails === "function" && h(Button, { onClick: openDetails }, "查看验收详情 →")));
     }
 
     function PlanTimeline({ plan, pipeline, data, openPipeline, refresh }) {
@@ -1586,7 +2237,9 @@
       // (including its latest goal_check record), and only appear once the
       // plan has a Pipeline to inspect.
       const hasPipeline = Boolean(pipeline || pipelineId);
-      const outputView = planOutputView(progress);
+      const stepOutputs = planStepOutputs(pipeline, progress);
+      const stepOutputById = new Map(stepOutputs.map((item) => [item.key, item]));
+      const finalView = planFinalView(pipeline, stepOutputs);
       const driftView = planDriftView(progress);
       const goalCheck = driftView.goalCheck;
       const goalCheckLabel = goalCheck && goalCheck.at ? formatDate(goalCheck.at) : "";
@@ -1604,6 +2257,26 @@
       const retryAction = useAction(refresh);
       const checkAction = useAction(refresh);
       const [checkNote, setCheckNote] = useState("");
+      const [preview, setPreview] = useState(null);
+      const taskForStep = (stepId) => {
+        const ownerId = String(pipeline?.steps?.find((step) => step.id === stepId)?.task_id || "").trim();
+        // The settled step owns the files, including worktree retries. An
+        // overview task is not required to construct the safe preview request.
+        if (ownerId) return { id: ownerId };
+        return (data?.tasks || []).find((item) => item.step_id === stepId
+          && (!plan.pipeline_id || item.pipeline_id === plan.pipeline_id));
+      };
+      const renderStepDelivery = (item) => {
+        const owner = item ? taskForStep(item.key) : null;
+        return h(StepDelivery, {
+          item,
+          taskId: owner?.id || "",
+          onPreview: (path, hostArtifact) => {
+            if (owner) setPreview({ taskId: owner.id, path, ...(hostArtifact ? { hostArtifact: true } : {}) });
+          },
+        });
+      };
+      useEffect(() => { setPreview(null); }, [plan.task_id]);
       const markChecked = () => {
         if (!pipelineId) return;
         setCheckNote("");
@@ -1650,31 +2323,16 @@
                   error && h("small", { title: String(item.error ?? "") }, error)));
               })),
             h("ol", { className: "tbc-timeline", "aria-label": "处理过程" },
-              stages.map((stage) => h("li", { key: stage.key, className: "tbc-tl", "data-state": stage.state },
-                h("span", { className: "tbc-tl-dot", "aria-hidden": true }),
-                h("div", null,
-                  h("strong", null, stage.label),
-                  stage.detail && h("small", null, stage.detail))))),
-            hasPipeline && h("section", { className: "tbc-convoutputs", "aria-label": "交付产物" },
-              h("h3", null, "交付产物"),
-              outputView.items.length > 0
-                ? h("ol", { className: "tbc-convoutputlist", "aria-label": "已完成步骤的交付产物" },
-                  outputView.items.map((item) => h("li", { key: item.key, className: "tbc-convoutput" },
-                    h("div", { className: "tbc-convoutputhead" },
-                      h("strong", null, item.title),
-                      h("small", { className: "tbc-node-delta",
-                        title: "新增 " + item.changes.added + "，修改 " + item.changes.modified + "，删除 " + item.changes.deleted },
-                        h("span", { className: "tbc-delta-add" }, "+" + item.changes.added),
-                        h("span", { className: "tbc-delta-mod" }, "~" + item.changes.modified),
-                        h("span", { className: "tbc-delta-del" }, "-" + item.changes.deleted))),
-                    item.files.length > 0
-                      ? h("ul", { className: "tbc-convofiles", "aria-label": item.title + " 的交付文件" },
-                        item.files.map((file, index) => h("li", { key: index, className: "tbc-convofile" },
-                          h("span", { className: "tbc-convofilepath", title: file.path }, file.path),
-                          h("small", { className: "tbc-convofilesize" }, file.size + " B"))))
-                      : h("small", { className: "tbc-convonooutput" }, "未记录交付文件"))))
-                : h("small", { className: "tbc-convonooutput" }, "暂无已完成步骤的产物"),
-              outputView.remaining > 0 && h("small", { className: "tbc-convomore" }, "还有 " + outputView.remaining + " 项")),
+              stages.map((stage) => {
+                return h("li", { key: stage.key, className: "tbc-tl", "data-state": stage.state },
+                  h("span", { className: "tbc-tl-dot", "aria-hidden": true }),
+                  h("div", null,
+                    h("strong", null, stage.label),
+                    stage.detail && h("small", null, stage.detail),
+                    renderStepDelivery(stepOutputById.get(stage.key))
+                  )
+                );
+              })),
             hasPipeline && h("section", { className: "tbc-convogoalcheck", "aria-label": "目标核对" },
               h("div", { className: "tbc-convogoalhead" },
                 h("h3", null, "目标核对"),
@@ -1712,7 +2370,21 @@
                 disabled: retryAction.pending,
                 onClick: () => retryAction.run((body) => request("task_retry", { body }), { id: plan.task_id }),
               }, retryAction.pending ? "重跑中…" : "重新规划")),
-            h("small", { className: "tbc-id" }, plan.task_id))));
+            h("small", { className: "tbc-id" }, plan.task_id),
+            preview && h(FilePreview, {
+              taskId: preview.taskId,
+              path: preview.path,
+              hostArtifact: preview.hostArtifact,
+              close: () => setPreview(null),
+            }))),
+        finalView.visible && h("div", { className: "tbc-reply tbc-finalreply", "aria-label": "最终成果回复" },
+          h("span", { className: "tbc-mark tbc-smallmark", "aria-hidden": true }, "TB"),
+          h(FinalOutcomeCard, {
+            view: finalView,
+            elapsed: conversationElapsed(plan, now),
+            openDetails: pipelineId && typeof openPipeline === "function" ? () => openPipeline(pipelineId) : null,
+            titleId: "tbc-final-title-" + pipelineId,
+          })));
     }
 
     const HOME_PLAN_KEY = "tb-console-home-plan";
@@ -2212,7 +2884,7 @@
                       ? h("div", { className: "tbc-wsrow" },
                         h("input", {
                           name: "workspace", ref: workspaceInput, required: true,
-                          placeholder: "输入主仓库绝对路径，如 /path/to/repository",
+                          placeholder: "输入主仓库绝对路径，如 /Users/example/tbd",
                           maxLength: 4096, disabled: action.pending, onKeyDown: onComposerKeyDown,
                           value: workspace, onChange: (e) => selectPrimaryWorkspace(e.target.value),
                         }),
@@ -2279,14 +2951,14 @@
                     h("option", { value: "__custom__" }, "＋ 手动输入其他路径…"))
                     : h(React.Fragment, null,
                       h("input", { value: extraDraft, disabled: action.pending,
-                        placeholder: "输入关联仓库绝对路径（如 /path/to/repository）",
+                        placeholder: "输入关联仓库绝对路径（如 /Users/example/tbd）",
                         onChange: (e) => setExtraDraft(e.target.value),
                         onKeyDown: (e) => { if (e.key === "Enter") { e.preventDefault(); addExtraWorkspace(extraDraft); } } }),
                       h(Button, { disabled: action.pending || !extraDraft.trim(), onClick: () => addExtraWorkspace(extraDraft) }, "添加")),
                   h(Button, { disabled: action.pending, onClick: () => { setShowExtraInput(false); setCustomExtra(false); setExtraDraft(""); } }, "收起")))))));
     }
 
-    function Graph({ pipeline, stepId: selected, select, children }) {
+    function Graph({ pipeline, stepId: selected, select, children, hidden = false, id = undefined }) {
       const graph = useMemo(() => layoutDag(buildDag(pipeline.steps || [])), [pipeline.steps]);
       const viewport = useRef(null);
       const nodeRefs = useRef({});
@@ -2315,6 +2987,7 @@
           right: nodeRect.right - viewportRect.left + element.scrollLeft,
           bottom: nodeRect.bottom - viewportRect.top + element.scrollTop,
           margin: GRAPH_REVEAL_MARGIN,
+          rightInset: children ? Math.min(392, Math.max(0, element.clientWidth - 140)) : 0,
         });
         if (!target.changed) return;
         element.scrollTo({ left: target.left, top: target.top, behavior });
@@ -2470,12 +3143,11 @@
         event.stopPropagation();
       }
 
-      return h("div", { className: "tbc-graph" },
+      return h("div", { className: "tbc-graph", hidden, id },
         h("div", { className: "tbc-graphbar" },
-          h("span", { className: "tbc-graphhint", "data-active": dragging, role: "status" },
-            dragging ? "拖动画布 · 松开结束" : graph.nodes.length + " 步"
-              + (selected ? " · 点击节点切换详情" : " · 点击节点查看详情")
-              + " · 方向键定位，Enter 打开"),
+          h("span", { className: "tbc-graphhint", "data-active": dragging, role: "status",
+            title: "点击节点查看详情；方向键定位，Enter 打开" },
+            dragging ? "拖动画布 · 松开结束" : graph.nodes.length + " 步 · 点击查看详情"),
           h("div", { className: "tbc-zoom", "aria-label": "画布缩放" },
             h(Button, { "aria-label": "缩小", onClick: () => changeZoom(zoom - .2) }, "−"),
             h("span", null, Math.round(zoom * 100) + "%"),
@@ -2498,27 +3170,31 @@
                 "data-graph-node": node.id, "data-graph-focus": node.id === focusId,
                 tabIndex: node.id === focusId ? 0 : -1,
                 ref: (element) => { if (element) nodeRefs.current[node.id] = element; else delete nodeRefs.current[node.id]; },
-                title: [node.step.title || node.id, node.step.task_duration && "执行时长 " + node.step.task_duration].filter(Boolean).join(" · "),
+                title: node.step.title || node.id,
                 onFocus: () => setFocusId(node.id),
                 onClick: () => chooseNode(node.id),
                 style: { left: node.x, top: node.y, width: graph.nodeWidth, height: graph.nodeHeight },
               }, h("strong", null, node.step.title || node.id),
               h("span", null,
-                h("span", null, h(StepStatus, { step: node.step }), h("small", null, QUEUES[node.step.tier || node.step.queue] || node.step.tier || node.step.queue)),
-                h("span", { className: "tbc-node-meta" },
-                  h(ChangeBadge, { step: node.step }),
-                  node.step.task_duration && h("small", { className: "tbc-node-time" }, node.step.task_duration)))))))),
+                h("span", null, h(StepStatus, { step: node.step })),
+                h("span", { className: "tbc-node-meta" }))))))),
         children);
     }
 
-    function StepDrawer({ step, close, openTask, pipelineId, tasks, refresh, onReviewed, isolation }) {
+    function StepDrawer({ step, close, openTask, openFile, pipelineId, tasks, refresh, onReviewed, isolation }) {
       const action = useAction(refresh);
-      useEffect(() => {
-        const onKey = (event) => { if (event.key === "Escape") close(); };
-        window.addEventListener("keydown", onKey);
-        return () => { window.removeEventListener("keydown", onKey); };
-      }, [close]);
+      const panel = useRef(null);
+      useModalFocus(panel, true, {
+        onClose: close,
+        pending: action.pending,
+        initialFocus: ".tbc-drawerhead button",
+      });
       const stepTask = (tasks || []).find((item) => item.id === step.task_id);
+      const stepFiles = (Array.isArray(step.files) ? step.files : [])
+        .filter((item) => item && typeof item === "object" && typeof item.path === "string" && item.path.trim());
+      const previewFileButton = (path, key) => step.task_id && typeof openFile === "function"
+        ? h(FileLink, { key, path, onClick: () => openFile({ taskId: step.task_id, path }) })
+        : h("span", { key, className: "tbc-convofilepath", title: path }, path);
       const reviews = step.reviews || [];
       const outside = scopeOutside(step);
       const originalError = step.error || step.review_adoption?.original_error;
@@ -2560,9 +3236,11 @@
               duration && h("small", null, "用时 " + duration),
               h(Button, { onClick: () => openTask(item.task_id, item.tier || item.queue) }, "查看复核任务 →")));
         }) : h(Empty, null, "还没有 AI 复核。复核会读取这次执行留下的产物，并在这里给出结论与证据。"));
-      return h("aside", { className: "tbc-drawer", role: "dialog", "aria-label": "步骤详情" },
+      return h("aside", { className: "tbc-drawer", role: "dialog", ref: panel, tabIndex: -1,
+        "aria-modal": true, "aria-label": "步骤详情", "aria-labelledby": "tbc-stepdrawer-title" },
         h("div", { className: "tbc-drawerhead" },
-          h("div", null, h("small", null, (QUEUES[step.tier || step.queue] || step.tier || step.queue) + " · 步骤"), h("strong", null, step.title || step.id)),
+          h("div", null, h("small", null, (QUEUES[step.tier || step.queue] || step.tier || step.queue) + " · 步骤"),
+            h("strong", { id: "tbc-stepdrawer-title" }, step.title || step.id)),
           h(StepStatus, { step }),
           h(Button, { "aria-label": "关闭步骤详情", onClick: close }, "×")),
         h("div", { className: "tbc-drawerbody", "data-refresh-keep": true },
@@ -2588,7 +3266,11 @@
             h(Data, { label: "开始时间", value: stepTask?.started_at ? formatExact(stepTask.started_at) : null }),
             h(Data, { label: "结束时间", value: stepTask?.finished_at ? formatExact(stepTask.finished_at) : null }),
             h(Data, { label: "执行时长", value: taskDuration(stepTask) || null }),
-            h(Data, { label: "交付物", value: (step.deliverables || []).join("、") || "未声明" }),
+            (step.deliverables || []).length
+              ? h("div", { className: "tbc-data" }, h("span", null, "交付物"),
+                h("div", { className: "tbc-filelinks" },
+                  step.deliverables.filter((path) => typeof path === "string" && path.trim()).map((path) => previewFileButton(path, path))))
+              : h(Data, { label: "交付物", value: "未声明" }),
             h(Data, { label: "改动范围（scope）", value: stepScope(step) || "不限" }),
             outside.length > 0 && h("div", { className: "tbc-scopehint", role: "status" },
               h("span", { className: "tbc-blocklabel" },
@@ -2599,10 +3281,14 @@
               h("p", null, isolation === "worktree"
                 ? "worktree 隔离会把 scope 之外的改动判为验收失败，这些路径会被拒绝。"
                 : "shared 模式下这通常是同目录并发写入，仅供参考，不是失败。")),
-            h(Data, { label: "已核对文件",
-              value: step.files?.length
-                ? step.files.map((item) => item.path + "（" + item.size + " 字节）").join("、")
-                : step.status === "done" ? "未声明交付物，产物仅为上面的文字" : null }),
+            stepFiles.length
+              ? h("div", { className: "tbc-data" }, h("span", null, "已核对文件"),
+                h("ul", { className: "tbc-convofiles", "aria-label": "已核对文件" },
+                  stepFiles.map((file) => h("li", { key: file.path, className: "tbc-convofile" },
+                    previewFileButton(file.path, "file-" + file.path),
+                    h("small", { className: "tbc-convofilesize" }, file.size + " B")))))
+              : h(Data, { label: "已核对文件",
+                value: step.status === "done" ? "未声明交付物，产物仅为上面的文字" : null }),
             h(Data, { label: "工作区变化", value: workspaceChangeText(step) }),
             h(Data, { label: "产物", value: step.artifact }),
             h(Data, { label: "任务说明", value: step.prompt })),
@@ -2613,6 +3299,12 @@
       const [raw, setRaw] = useState("");
       const [visible, setVisible] = useState(false);
       const action = useAction(refresh);
+      const panel = useRef(null);
+      useModalFocus(panel, visible, {
+        onClose: () => setVisible(false),
+        pending: action.pending,
+        initialFocus: "textarea",
+      });
       function submit(event) {
         event.preventDefault();
         action.run(async () => {
@@ -2623,8 +3315,9 @@
       }
       return h(React.Fragment, null, h(Button, { onClick: () => setVisible(!visible), "aria-expanded": visible }, "导入 JSON"),
         visible && h("div", { className: "tbc-shade", onClick: (e) => { if (e.target === e.currentTarget && !action.pending) setVisible(false); } },
-          h("form", { className: "tbc-dialog tbc-panel", role: "dialog", "aria-modal": true, "aria-label": "导入流水线", onSubmit: submit },
-            h("h2", null, "导入流水线"),
+          h("form", { className: "tbc-dialog tbc-panel", ref: panel, tabIndex: -1,
+            role: "dialog", "aria-modal": true, "aria-label": "导入流水线", "aria-labelledby": "tbc-import-title", onSubmit: submit },
+            h("h2", { id: "tbc-import-title" }, "导入流水线"),
             h(Field, { label: "流水线 JSON" }, h("textarea", { rows: 12, value: raw, required: true, onChange: (e) => setRaw(e.target.value) })),
             h(Notice, { error: true }, action.error),
             h("div", { className: "tbc-actions" },
@@ -2633,18 +3326,67 @@
               h(Button, { type: "submit", primary: true, disabled: action.pending }, action.pending ? "提交中…" : "提交并执行")))));
     }
 
-    function Pipeline({ data, refresh, requested, openPipeline, openTask, goHome }) {
+    function PipelineDeliveries({ pipeline, steps, onPreview }) {
+      const source = pipeline && typeof pipeline === "object" ? pipeline : { steps: [] };
+      const items = planStepOutputs(source, null);
+      const shownSteps = Array.isArray(steps) ? steps : [];
+      const finalView = planFinalView(source, items);
+      const done = items.filter((item) => item.status === "done").length;
+      return h(React.Fragment, null,
+        h("section", { className: "tbc-flowdeliveries", "aria-label": "逐步交付" },
+          h("div", { className: "tbc-flowdeliverieshead" },
+            h("div", null, h("small", null, "STEP DELIVERY"), h("h2", null, "逐步交付")),
+            h("span", null, done + " / " + items.length + " 步完成")),
+          items.length > 0 ? h("ol", { className: "tbc-flowdeliverylist" },
+            items.map((item, index) => {
+              const shown = shownSteps.find((step) => step.id === item.key) || item;
+              const hasDelivery = item.status === "done" || Boolean(item.artifact) || item.files.length > 0;
+              const settled = ["done", "failed", "rejected", "canceled"].includes(item.status);
+              return h("li", { key: item.key, className: "tbc-flowdelivery", "data-state": item.status },
+                h("div", { className: "tbc-flowdeliveryhead" },
+                  h("span", { className: "tbc-flowdeliveryindex" }, String(index + 1).padStart(2, "0")),
+                  h("div", { className: "tbc-flowdeliverytitle" },
+                    h("strong", null, item.title),
+                    h("small", null, [QUEUES[item.tier || item.queue] || item.tier || item.queue,
+                      item.task_id, shown.task_duration && "用时 " + shown.task_duration]
+                      .filter(Boolean).join(" · ") || item.key)),
+                  h("div", { className: "tbc-flowdeliverystatus" },
+                    h(Status, { state: item.status }),
+                    (item.status === "done" || item.files.length > 0) && h("small", null, item.files.length + " 个文件"))),
+                h("div", { className: "tbc-flowdeliverybody" },
+                  !hasDelivery && h("small", { className: "tbc-flowdeliverypending" }, settled
+                    ? "该步骤没有可展示的交付文件或相关链接。"
+                    : "步骤完成后，相关链接和交付文件会显示在这里。"),
+                  h(StepDelivery, {
+                    item,
+                    taskId: item.task_id,
+                    onPreview: typeof onPreview === "function"
+                      ? (path, hostArtifact) => onPreview({
+                        taskId: item.task_id, path, ...(hostArtifact ? { hostArtifact: true } : {}),
+                      }) : null,
+                  })));
+            }))
+            : h("small", { className: "tbc-flowdeliverypending" }, "尚未下发执行步骤。")),
+        finalView.visible && h(FinalOutcomeCard, {
+          view: finalView,
+          className: "tbc-pipelinefinal",
+          titleId: "tbc-pipeline-final-title-" + (source.id || "current"),
+        }));
+    }
+
+    function Pipeline({ data, refresh, requested, openPipeline, openTask, openFile, goHome }) {
       const [id, setId] = useState(requested || "");
       useEffect(() => { if (requested) setId(requested); }, [requested]);
       const [filter, setFilter] = useState("");
       const [selected, setSelected] = useState("");
+      const [panelView, setPanelView] = useState("graph");
       const [detail, setDetail] = useState(null);
       const [detailError, setDetailError] = useState("");
       const [removed, setRemoved] = useState([]);
       const action = useAction(refresh);
       const pipelines = (data?.pipelines || []).filter((item) => !removed.includes(item.id));
       const summary = pipelines.find((item) => item.id === id) || (!id ? pipelines[0] : null);
-      const currentId = id || summary?.id;
+      const currentId = id || summary?.id || "";
       const pipeline = summary || (detail?.id === currentId ? withReviewStatuses(detail, data?.tasks || []) : null);
       const match = filter.trim().toLowerCase();
       const filtered = pipelines.filter((p) => (p.title + " " + p.id).toLowerCase().includes(match));
@@ -2656,6 +3398,7 @@
         return { ...shown, task_duration: duration };
       });
       const step = steps.find((item) => item.id === selected);
+      useEffect(() => { setPanelView("graph"); openFile(null); }, [currentId]);
       useEffect(() => {
         if (!currentId || summary) return;
         const controller = new AbortController();
@@ -2665,7 +3408,15 @@
         });
         return () => controller.abort();
       }, [currentId, !!summary]);
-      function choose(next) { setId(next); setSelected(""); openPipeline(next); }
+      function choose(next) { setId(next); setSelected(""); setPanelView("graph"); openFile(null); openPipeline(next); }
+      function toggleDeliveries() {
+        setPanelView((current) => current === "graph" ? "delivery" : "graph");
+        setSelected("");
+        openFile(null);
+      }
+      function switchPause(body, paused) {
+        return paused ? request("pipeline_resume", { body }) : request("pipeline_pause", { body });
+      }
       function remove(current) {
         if (!window.confirm("删除流水线「" + current.title + "」？其规划记录和全部关联任务都会永久删除，运行中的任务会被取消。")) return;
         const remaining = pipelines.filter((item) => item.id !== current.id);
@@ -2698,17 +3449,36 @@
               h("div", { className: "tbc-flowhead" },
                 h("div", { className: "tbc-flowtitle" }, h("h2", null, pipeline.title),
                   h(PipelineStatus, { pipeline })),
-                h("div", { className: "tbc-actions" }, h(Progress, { pipeline }),
+                h("div", { className: "tbc-actions" },
+                  h(Button, {
+                    primary: panelView === "delivery",
+                    "aria-pressed": panelView === "delivery",
+                    "aria-controls": panelView === "delivery" ? "tbc-canvas-" + pipeline.id : "tbc-delivery-" + pipeline.id,
+                    onClick: toggleDeliveries,
+                  }, panelView === "delivery" ? "返回依赖图" : "交付成果"),
+                  h(Progress, { pipeline }),
                   h(Button, { disabled: action.pending || !steps.some((item) => ["queued", "running"].includes(item.status)),
                     onClick: () => action.run((body) => request("pipeline_resume", { body }), { id: pipeline.id }, setDetail) }, "校准状态"),
+                  h(Button, {
+                    disabled: action.pending || ["done", "blocked", "pausing"].includes(pipeline.status),
+                    onClick: () => action.run(
+                      (body) => switchPause(body, pipeline.status === "paused"),
+                      { id: pipeline.id },
+                      setDetail,
+                    ),
+                  }, pipeline.status === "paused" ? "继续执行" : pipeline.status === "pausing" ? "正在暂停…" : "暂停"),
                   h(RetryPipeline, { pipeline, steps, pending: action.pending, run: action.run, onDone: setDetail }),
                   h(Button, { className: "tbc-danger", disabled: action.pending, onClick: () => remove(pipeline) }, "删除"))),
-              h(GateLine, { pipeline }),
-              h(IsolationLine, { pipeline }),
               h(Notice, { error: true }, action.error),
-              h(Graph, { pipeline: { ...pipeline, steps }, stepId: step?.id, select: setSelected },
-                step && h(StepDrawer, { step, close: () => setSelected(""), openTask, pipelineId: pipeline.id,
-                  isolation: pipeline.isolation, tasks: data?.tasks || [], refresh, onReviewed: setDetail })))) :
+              h(Graph, { pipeline: { ...pipeline, steps }, stepId: step?.id, select: setSelected,
+                id: "tbc-canvas-" + pipeline.id, hidden: panelView !== "graph" },
+                step && h(StepDrawer, { step, close: () => setSelected(""), openTask, openFile, pipelineId: pipeline.id,
+                  isolation: pipeline.isolation, tasks: data?.tasks || [], refresh, onReviewed: setDetail })),
+              h("div", { className: "tbc-flowdeliveryview", id: "tbc-delivery-" + pipeline.id,
+                hidden: panelView !== "delivery", "data-refresh-keep": true, "aria-label": "流水线交付成果" },
+                h(GateLine, { pipeline }),
+                h(IsolationLine, { pipeline }),
+                h(PipelineDeliveries, { pipeline, steps, onPreview: openFile })))) :
             h("div", { className: "tbc-panel tbc-flow-empty" }, detailError ? h(Notice, { error: true }, detailError) : h(Empty, null, currentId ? "正在读取流水线…" : "从首页创建流水线，或导入流水线 JSON。"))));
     }
 
@@ -2837,13 +3607,24 @@
       };
     }
 
-    function TaskDetail({ taskId, stamp, close, refresh, openPipeline, reviewStatus, panelRef }) {
+    function TaskDetail({ taskId, stamp, close, refresh, openPipeline, reviewStatus, panelRef, returnFocus }) {
       const [task, setTask] = useState(null);
       const [error, setError] = useState("");
       const [tier, setTier] = useState("mid");
+      const [previewPath, setPreviewPath] = useState("");
       const action = useAction(refresh);
+      const narrow = useNarrowPanel(panelRef);
+      useModalFocus(panelRef, narrow, {
+        onClose: close,
+        pending: action.pending,
+        initialFocus: ".tbc-sectionhead button",
+        returnFocus,
+        // Escape keeps its existing rule: never close from a typing control.
+        handleEscape: false,
+      });
       const currentTier = task?.tier || task?.queue || "mid";
       useEffect(() => { if (task?.tier || task?.queue) setTier(task.tier || task.queue); }, [task?.id, task?.tier, task?.queue]);
+      useEffect(() => { setPreviewPath(""); }, [taskId]);
       useEffect(() => {
         const controller = new AbortController();
         request("task", { id: taskId, signal: controller.signal }).then((next) => {
@@ -2861,15 +3642,19 @@
       const execution = taskExecutionView(task?.execution);
       const artifacts = stepArtifactView(step);
       const changeKinds = [["added", "新增", "+"], ["modified", "修改", "~"], ["deleted", "删除", "-"]];
-      return h("aside", { className: "tbc-panel tbc-taskdetail", "aria-label": "任务详情", "data-refresh-keep": true,
-        ref: panelRef, tabIndex: -1,
+      return h("aside", { className: "tbc-panel tbc-taskdetail", role: narrow ? "dialog" : "region",
+        "aria-label": "任务详情", "aria-labelledby": "tbc-taskdetail-title",
+        "aria-modal": narrow ? true : undefined, "data-modal": narrow ? "true" : "false",
+        "data-refresh-keep": true, ref: panelRef, tabIndex: -1,
         onKeyDown: (event) => {
+          if (event.defaultPrevented) return;
           if (event.key !== "Escape" || queueTypingTarget(event.target)) return;
           event.preventDefault();
           event.stopPropagation();
+          if (action.pending) return;
           close();
         } },
-        h("div", { className: "tbc-sectionhead" }, h("h2", null, task?.title || "任务详情"),
+        h("div", { className: "tbc-sectionhead" }, h("h2", { id: "tbc-taskdetail-title" }, task?.title || "任务详情"),
           h(Button, { onClick: close, "aria-label": "关闭任务详情" }, "关闭")),
         h("div", { className: "tbc-taskbody" },
           h("div", { className: "tbc-rowmeta" }, h("span", { className: "tbc-id" }, taskId),
@@ -2912,13 +3697,19 @@
               h("h3", null, "中间产物"),
               h("div", { className: "tbc-stepdata" },
                 h(Data, { label: "产物", value: artifacts.artifact }),
-                h(Data, { label: "交付物", value: artifacts.deliverables.join("、") || "未声明" })),
+                h("div", { className: "tbc-data", "aria-label": "交付物" },
+                  h("span", null, "交付物"),
+                  artifacts.deliverables.length
+                    ? h("div", { className: "tbc-filelinks" }, artifacts.deliverables.map((path) => h(FileLink, {
+                      key: path, path, onClick: () => setPreviewPath(path),
+                    })))
+                    : h("pre", null, "未声明"))),
               h("div", { className: "tbc-taskfiles" },
                 h("strong", null, "文件"),
                 artifacts.files.length
                   ? h("ul", { className: "tbc-convofiles", "aria-label": "中间产物文件" },
                     artifacts.files.map((file, index) => h("li", { key: index + "-" + file.path, className: "tbc-convofile" },
-                      h("span", { className: "tbc-convofilepath", title: file.path }, file.path),
+                      h(FileLink, { path: file.path, onClick: () => setPreviewPath(file.path) }),
                       h("small", { className: "tbc-convofilesize" }, file.size + " B"))))
                   : h("small", { className: "tbc-taskempty" }, "未记录文件"),
                 artifacts.filesRemaining > 0 && h("small", { className: "tbc-convomore" },
@@ -2958,7 +3749,12 @@
               h(Data, { label: "执行错误", value: task.error !== acceptance?.error ? task.error : null })),
             h("details", null, h("summary", null, "执行信息"),
               h(Data, { label: "任务说明", value: task.prompt }))) :
-            !error && h(Empty, null, "正在读取任务…")));
+            !error && h(Empty, null, "正在读取任务…")),
+        previewPath && h(FilePreview, {
+          taskId,
+          path: previewPath,
+          close: () => setPreviewPath(""),
+        }));
     }
 
     function ManualTask({ data, refresh, select }) {
@@ -2966,6 +3762,12 @@
       const [visible, setVisible] = useState(false);
       const [wsValue, setWsValue] = useState(rememberedWorkspace);
       const [customWs, setCustomWs] = useState(false);
+      const panel = useRef(null);
+      useModalFocus(panel, visible, {
+        onClose: () => setVisible(false),
+        pending: action.pending,
+        initialFocus: "input[name=title]",
+      });
       const known = useMemo(() => collectKnownWorkspaces(data, loadSavedWorkspaces()), [data?.plans, data?.pipelines, data?.workspaces, visible]);
       const useCustomWs = customWs || !known.length || (Boolean(wsValue.trim()) && !known.includes(wsValue.trim()));
       function submit(event) {
@@ -2982,8 +3784,9 @@
       return h(React.Fragment, null,
         h(Button, { onClick: () => setVisible(!visible), "aria-expanded": visible, title: "可手动交接或自动执行" }, "新建任务"),
         visible && h("div", { className: "tbc-shade", onClick: (e) => { if (e.target === e.currentTarget && !action.pending) setVisible(false); } },
-          h("form", { className: "tbc-dialog tbc-panel", role: "dialog", "aria-modal": true, "aria-label": "新建任务", onSubmit: submit },
-            h("h2", null, "新建任务"),
+          h("form", { className: "tbc-dialog tbc-panel", ref: panel, tabIndex: -1,
+            role: "dialog", "aria-modal": true, "aria-label": "新建任务", "aria-labelledby": "tbc-newtask-title", onSubmit: submit },
+            h("h2", { id: "tbc-newtask-title" }, "新建任务"),
             h(Field, { label: "执行器" }, h("select", { name: "executor", defaultValue: "dsh" },
               Object.entries(TASK_EXECUTORS).map(([value, label]) => h("option", { value, key: value }, label)))),
             h(Field, { label: "模型档位" }, h("select", { name: "tier", defaultValue: "mid" }, TIERS.map((tier) => h("option", { value: tier, key: tier }, QUEUES[tier] + " · " + TIER_HINT[tier])))),
@@ -3217,7 +4020,7 @@
                 h("span", null, "继续向下滚动自动加载 · 剩余 " + rest + " 条"),
                 h(Button, { onClick: () => setLimit((value) => value + QUEUE_PAGE) }, "加载更多"))
               : tasks.length > 0 && h("p", { className: "tbc-loadend" }, "已显示全部 " + tasks.length + " 条")),
-          selected ? h(TaskDetail, { key: selected, taskId: selected, stamp, reviewStatus: reviewStatuses.get(selected), close: closeDetail, refresh, openPipeline, panelRef: detail }) :
+          selected ? h(TaskDetail, { key: selected, taskId: selected, stamp, reviewStatus: reviewStatuses.get(selected), close: closeDetail, refresh, openPipeline, panelRef: detail, returnFocus: () => rows.current[selected] }) :
             h("aside", { className: "tbc-panel tbc-qplaceholder", "aria-label": "任务详情" },
               h("strong", null, "选择一条任务"),
               h("small", null, "点击左侧任意任务，查看产物、结果和执行记录。"))));
@@ -3379,6 +4182,7 @@
       const [linkedPipeline, setLinkedPipeline] = useState("");
       const [composeToken, setComposeToken] = useState(0);
       const [task, setTask] = useState("");
+      const [filePreview, setFilePreview] = useState(null);
       const [refreshNote, setRefreshNote] = useState({ phase: "idle", text: "" });
       const sequence = useRef(0);
       const latest = useRef(0);
@@ -3557,9 +4361,9 @@
           inFlight.current = null;
         };
       }, [refresh]);
-      useEffect(() => { content.current?.scrollTo(0, 0); }, [page]);
-      function openPipeline(id) { setPipeline(id); if (!id) setLinkedPipeline(""); setPage("pipeline"); }
-      function openTask(id) { setTask(id); setPage("queue"); }
+      useEffect(() => { content.current?.scrollTo(0, 0); setFilePreview(null); }, [page]);
+      function openPipeline(id) { setFilePreview(null); setPipeline(id); if (!id) setLinkedPipeline(""); setPage("pipeline"); }
+      function openTask(id) { setFilePreview(null); setTask(id); setPage("queue"); }
       return h("div", { className: "tbc" },
         h("header", { className: "tbc-header" },
           h("div", { className: "tbc-brand" }, h("span", { className: "tbc-mark", "aria-hidden": true }, "TB"), h("strong", null, "TB 控制台")),
@@ -3581,9 +4385,15 @@
           !data && !error && h(Empty, null, "正在读取 TB 数据…"),
           view && h(React.Fragment, null,
             h("div", { hidden: page !== "home", className: "tbc-homehost" }, h(Home, { data: view, refresh, openPipeline, composeToken, onActive: (plan) => setLinkedPipeline(plan?.pipeline_id || "") })),
-            page === "pipeline" && h(Pipeline, { data: view, refresh, requested: pipeline || linkedPipeline, openPipeline, openTask, goHome: () => { setComposeToken((current) => current + 1); setPage("home"); } }),
+            page === "pipeline" && h(Pipeline, { data: view, refresh, requested: pipeline || linkedPipeline, openPipeline, openTask, openFile: setFilePreview, goHome: () => { setComposeToken((current) => current + 1); setPage("home"); } }),
             page === "queue" && h(Queue, { key: task, data: view, refresh, requested: task, openPipeline }),
-            page === "config" && h(Config, { data: view, refresh }))));
+            page === "config" && h(Config, { data: view, refresh }))),
+        filePreview && h(FilePreview, {
+          taskId: filePreview.taskId,
+          path: filePreview.path,
+          hostArtifact: filePreview.hostArtifact,
+          close: () => setFilePreview(null),
+        }));
     }
 
     function ConsolePanel() {

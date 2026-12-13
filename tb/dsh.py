@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib import request
@@ -35,8 +35,13 @@ class ExecutionResult:
     fallback_from: str | None = None
     fallback_to: str | None = None
     input_request: dict[str, Any] | None = None
+    workspace_request: dict[str, Any] | None = None
+    # True only when every observed tool is known to be read-only.  None means
+    # the caller did not provide enough evidence for safe exit-and-requeue.
+    side_effect_free: bool | None = None
     model: str | None = None
     usage: dict[str, int] | None = None
+    diagnostics: list[str] = field(default_factory=list)
 
     def metadata(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -53,6 +58,8 @@ class ExecutionResult:
         if self.fallback_from or self.fallback_to:
             data["fallback_from"] = self.fallback_from
             data["fallback_to"] = self.fallback_to
+        if self.diagnostics:
+            data["diagnostics"] = list(self.diagnostics)
         return data
 
 
@@ -480,6 +487,9 @@ def _execute_cli(
     messages: queue.Queue[object] = queue.Queue()
     final_text: str | None = None
     input_request: dict[str, Any] | None = None
+    workspace_request: dict[str, Any] | None = None
+    side_effect_free = True
+    direct_tool_events = 0
     session_id: str | None = None
     tool_calls = 0
     tool_counter = ToolCallCounter()
@@ -497,6 +507,14 @@ def _execute_cli(
         max_tool_calls = int(task.get("max_tool_calls") or 0)
     except (TypeError, ValueError):
         max_tool_calls = 0
+    # A standalone max_tool_calls remains a hard compatibility limit. Pipeline
+    # tasks warn by default, including legacy queued records without the mode.
+    tool_budget_mode = (
+        "hard"
+        if not task.get("pipeline_id") or task.get("tool_budget_mode") == "hard"
+        else "warn"
+    )
+    diagnostics: list[str] = []
     result_error: str | None = None
     proc: subprocess.Popen[str] | None = None
 
@@ -539,25 +557,50 @@ def _execute_cli(
             def read_stdout() -> None:
                 try:
                     for line in proc.stdout:
-                        messages.put(line)
+                        # Queue arrival time distinguishes output received before
+                        # the deadline from work genuinely produced afterwards.
+                        messages.put((time.monotonic(), line))
                 finally:
-                    messages.put(None)
+                    messages.put((time.monotonic(), None))
 
             reader = threading.Thread(target=read_stdout, name=f"tb-{executor}-{task_id}", daemon=True)
             reader.start()
             deadline = (time.monotonic() + timeout) if timeout is not None else None
+            stopped_after_final = False
+
+            def deadline_action(expired: bool | None = None) -> bool:
+                """Keep a terminal result already read; stop an unfinished run."""
+                nonlocal stopped_after_final
+                if expired is None:
+                    expired = deadline is not None and time.monotonic() > deadline
+                if deadline is None or not expired:
+                    return False
+                if final_text is not None:
+                    # A full final/result event is a completed agent response. Do
+                    # not replace it with a timeout merely because the CLI has
+                    # not exited yet; stop only the remaining process lifetime.
+                    if proc.poll() is None:
+                        stopped_after_final = True
+                        _signal_process(proc.pid, signal.SIGTERM)
+                        try:
+                            proc.wait(timeout=0.2)
+                        except subprocess.TimeoutExpired:
+                            _signal_process(proc.pid, signal.SIGKILL)
+                    return True
+                _signal_process(proc.pid, signal.SIGTERM)
+                time.sleep(0.2)
+                if proc.poll() is None:
+                    _signal_process(proc.pid, signal.SIGKILL)
+                raise TimeoutError(f"{label} 执行超过 {timeout:g} 秒")
+
             reader_done = False
             while not reader_done:
-                if deadline is not None and time.monotonic() > deadline:
-                    _signal_process(proc.pid, signal.SIGTERM)
-                    time.sleep(0.2)
-                    if proc.poll() is None:
-                        _signal_process(proc.pid, signal.SIGKILL)
-                    raise TimeoutError(f"{label} 执行超过 {timeout:g} 秒")
                 try:
-                    line = messages.get(timeout=0.1)
+                    received_at, line = messages.get(timeout=0.1)
                 except queue.Empty:
                     if proc.poll() is not None and not reader.is_alive():
+                        break
+                    if deadline_action():
                         break
                     continue
                 if line is None:
@@ -568,8 +611,12 @@ def _execute_cli(
                 try:
                     event = json.loads(str(line))
                 except json.JSONDecodeError:
+                    if deadline_action(deadline is not None and received_at > deadline):
+                        break
                     continue
                 if not isinstance(event, dict):
+                    if deadline_action(deadline is not None and received_at > deadline):
+                        break
                     continue
                 kind = event.get("type")
                 # One counter for every shape the CLI can emit: normalized
@@ -578,11 +625,39 @@ def _execute_cli(
                 counted = tool_counter.feed(event)
                 if counted != tool_calls:
                     tool_calls = counted
+                    if kind == "tool_call":
+                        from tb.workspace_requests import tool_name_is_read_only
+
+                        direct_tool_events += 1
+                        if not tool_name_is_read_only(event.get("tool") or event.get("name")):
+                            side_effect_free = False
+                    elif kind == "assistant":
+                        from tb.workspace_requests import tool_name_is_read_only
+
+                        message = event.get("message")
+                        content = message.get("content") if isinstance(message, dict) else None
+                        for block in content if isinstance(content, list) else []:
+                            if not isinstance(block, dict) or block.get("type") != "tool_use":
+                                continue
+                            direct_tool_events += 1
+                            if not tool_name_is_read_only(block.get("name")):
+                                side_effect_free = False
+                    else:
+                        # Unknown pass-through tool shapes are not proof that an
+                        # exit-and-requeue request is safe to replay.
+                        side_effect_free = False
                     if max_tool_calls and tool_calls > max_tool_calls:
-                        _signal_process(proc.pid, signal.SIGTERM)
-                        raise RuntimeError(
-                            f"{label} 超出工具调用预算: {tool_calls} > {max_tool_calls}，已截停"
-                        )
+                        message = f"{label} 超出工具调用预算: {tool_calls} > {max_tool_calls}"
+                        if tool_budget_mode == "hard":
+                            _signal_process(proc.pid, signal.SIGTERM)
+                            raise RuntimeError(message + "，已截停")
+                        if not diagnostics:
+                            diagnostics.append(message + "，告警模式继续执行")
+                            _update_runtime(
+                                state_path,
+                                tool_calls=tool_calls,
+                                diagnostics=list(diagnostics),
+                            )
                 if is_claude:
                     if event.get("session_id") and session_id is None:
                         session_id = str(event["session_id"])
@@ -631,13 +706,23 @@ def _execute_cli(
                     if input_request is not None or not task.get("input_enabled"):
                         raise ValueError("unexpected input_request event")
                     input_request = parse_request({k: v for k, v in event.items() if k != "type"})
+                elif kind == "workspace_request":
+                    from tb.workspace_requests import parse_request as parse_workspace_request
+
+                    if workspace_request is not None or not task.get("pipeline_id"):
+                        raise ValueError("unexpected workspace_request event")
+                    workspace_request = parse_workspace_request(
+                        {k: v for k, v in event.items() if k != "type"}
+                    )
                 elif kind == "final":
                     final_text = str(event.get("text") or "")
+                if deadline_action(deadline is not None and received_at > deadline):
+                    break
             returncode = proc.wait(timeout=5)
             reader.join(timeout=1)
             if result_error:
                 raise RuntimeError(f"{label}: {result_error[:1200]}；事件日志: {events_path}")
-            if returncode != 0:
+            if returncode != 0 and not stopped_after_final:
                 try:
                     detail = stderr_path.read_text(encoding="utf-8", errors="replace").strip()[-1200:]
                 except OSError:
@@ -652,14 +737,21 @@ def _execute_cli(
                         "改完记得重启对应 Worker）"
                     )
                 raise RuntimeError(f"{message}；诊断日志: {stderr_path}")
+            terminal_requests = sum(item is not None for item in (input_request, workspace_request))
             if final_text is not None and input_request is not None:
                 raise ValueError("received both final and input_request events")
-            if final_text is None and input_request is None:
+            if terminal_requests > 1 or (final_text is not None and terminal_requests):
+                raise ValueError("received both final and request events")
+            if final_text is None and not terminal_requests:
                 expected = "有效结果" if is_claude else "final 事件"
                 raise RuntimeError(f"{label} 没有返回{expected}；事件日志: {events_path}")
             return ExecutionResult(
                 text=final_text or "",
                 input_request=input_request,
+                workspace_request=workspace_request,
+                side_effect_free=(tool_calls == 0 or (
+                    side_effect_free and direct_tool_events >= tool_calls
+                )),
                 executor=executor,
                 session_id=session_id,
                 tool_calls=tool_calls,
@@ -667,6 +759,7 @@ def _execute_cli(
                 stderr_path=str(stderr_path),
                 model=str(wcfg.get("resolved_model") or wcfg.get("model") or "").strip() or None,
                 usage=usage_totals if saw_usage else None,
+                diagnostics=diagnostics,
             )
         finally:
             if proc is not None:
@@ -688,4 +781,5 @@ def _execute_cli(
                 session_id=session_id,
                 tool_calls=tool_calls,
                 finished_at=now_iso(),
+                **({"diagnostics": list(diagnostics)} if diagnostics else {}),
             )

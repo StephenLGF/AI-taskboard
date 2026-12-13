@@ -65,7 +65,7 @@ Usage:
   tb tasks [--tier high|mid|low] [--status STATUS] [--limit N] [--since DURATION] [--all] [--once]
                                     (single-queue timeline; default last 10m)
   tb list [worker|task] [--once]     (live, Ctrl-C to exit; --once for one shot)
-  tb pipeline list|show ID [--json]|resume ID|delete ID
+  tb pipeline list|show ID [--json]|pause ID [--note TEXT]|resume ID|delete ID
   tb pipeline check ID [--json] [--ack] [--note TEXT]
                                     (核对目标/状态/检查点/信号；--ack 只记录人工核对)
   tb logs [task-id]
@@ -358,7 +358,15 @@ def cmd_plan(argv: list[str]) -> int:
         if plan is None:
             raise ValueError(f"task {args.task_id} 不是规划任务；用 tb logs 查看普通任务")
         if args.json:
-            print(json.dumps(task, ensure_ascii=False, indent=2))
+            view = dict(task)
+            if plan.get("pipeline_id"):
+                try:
+                    from tb.pipeline import load_pipeline
+
+                    view["pipeline"] = load_pipeline(str(plan["pipeline_id"]), _data_dir())
+                except (FileNotFoundError, OSError, ValueError):
+                    pass
+            print(json.dumps(view, ensure_ascii=False, indent=2))
             return 0
         print(f"task: {task['id']}")
         print(f"task_status: {task['status']}")
@@ -405,6 +413,13 @@ def cmd_plan(argv: list[str]) -> int:
                     print(f"    默认值: {question['default']}")
         if plan.get("pipeline_id"):
             print(f"pipeline: {plan['pipeline_id']}")
+            try:
+                from tb.pipeline import format_pipeline, load_pipeline
+
+                print()
+                print(format_pipeline(load_pipeline(str(plan["pipeline_id"]), _data_dir()), _data_dir()))
+            except (FileNotFoundError, OSError, ValueError):
+                pass
         if plan.get("error"):
             print(f"error: {plan['error']}")
         if plan.get("fallback"):
@@ -1448,6 +1463,7 @@ def cmd_pipeline(argv: list[str]) -> int:
         is_allowed_step_failure,
         list_pipelines,
         load_pipeline,
+        pause_pipeline,
         reconcile_allowed_failures,
         record_goal_check,
         resume_pipeline,
@@ -1456,7 +1472,8 @@ def cmd_pipeline(argv: list[str]) -> int:
 
     usage = (
         "usage: tb pipeline submit FILE [--json] | wait ID [--timeout SECONDS] [--json] | "
-        "list | show ID [--json] | check ID [--json] [--ack] [--note TEXT] | resume ID | delete ID"
+        "list | show ID [--json] | check ID [--json] [--ack] [--note TEXT] | "
+        "pause ID [--note TEXT] | resume ID | delete ID"
     )
     if not argv or argv[0] in {"-h", "--help"}:
         print(usage, file=sys.stderr)
@@ -1490,9 +1507,30 @@ def cmd_pipeline(argv: list[str]) -> int:
         parser.add_argument("--timeout", type=float, default=1800.0)
         parser.add_argument("--json", action="store_true")
         args = parser.parse_args(rest)
-        if args.timeout <= 0:
-            raise ValueError("--timeout 必须大于 0")
+        if args.timeout < 0:
+            raise ValueError("--timeout 不能小于 0")
         from tb.step_input import coordinate
+
+        def step_rows(resolve_result_path: bool) -> list[dict[str, Any]]:
+            rows = []
+            for step in pipeline.get("steps") or []:
+                tid = step.get("task_id")
+                result_path = None
+                if resolve_result_path and tid:
+                    task_rec = find_task(str(tid), data_dir)
+                    if task_rec is not None:
+                        result_path = _ensure_result_path(task_rec, data_dir)
+                rows.append({
+                    "id": step.get("id"),
+                    "title": step.get("title"),
+                    "status": step.get("status"),
+                    "allow_failure": bool(step.get("allow_failure")),
+                    "task_id": tid,
+                    "summary": step.get("summary"),
+                    "result_path": result_path,
+                    "error": step.get("error"),
+                })
+            return rows
 
         deadline = time.monotonic() + args.timeout
         while True:
@@ -1514,30 +1552,12 @@ def cmd_pipeline(argv: list[str]) -> int:
                 return 2
             status = str(pipeline.get("status") or "running")
             if status in {"done", "blocked", "waiting_input"}:
-                step_rows = []
-                for step in pipeline.get("steps") or []:
-                    tid = step.get("task_id")
-                    result_path = None
-                    if tid:
-                        task_rec = find_task(str(tid), data_dir)
-                        if task_rec is not None:
-                            result_path = _ensure_result_path(task_rec, data_dir)
-                    step_rows.append({
-                        "id": step.get("id"),
-                        "title": step.get("title"),
-                        "status": step.get("status"),
-                        "allow_failure": bool(step.get("allow_failure")),
-                        "task_id": tid,
-                        "summary": step.get("summary"),
-                        "result_path": result_path,
-                        "error": step.get("error"),
-                    })
                 payload = {
                     "id": pipeline.get("id"),
                     "title": pipeline.get("title"),
                     "status": status,
                     "gate": pipeline.get("gate"),
-                    "steps": step_rows,
+                    "steps": step_rows(resolve_result_path=True),
                 }
                 if args.json:
                     print(json.dumps(payload, ensure_ascii=False))
@@ -1547,18 +1567,22 @@ def cmd_pipeline(argv: list[str]) -> int:
                         print("需要补充信息，请查看: tb supplement list", file=sys.stderr)
                 return 0 if status == "done" else 1
             if time.monotonic() > deadline:
+                message = (
+                    f"客户端等待流水线超时（{args.timeout:g} 秒），当前状态为 {status}；"
+                    "流水线仍会继续运行，本次等待不会取消或重排步骤"
+                )
                 if args.json:
                     print(json.dumps({
                         "id": args.id,
+                        "title": pipeline.get("title"),
                         "status": "timeout",
                         "pipeline_status": status,
-                        "error": f"等待流水线超时（{args.timeout:g} 秒），当前状态为 {status}",
+                        "error": message,
+                        "gate": pipeline.get("gate"),
+                        "steps": step_rows(resolve_result_path=False),
                     }, ensure_ascii=False))
                 else:
-                    print(
-                        f"tb: 等待流水线超时（{args.timeout:g} 秒），当前状态为 {status}",
-                        file=sys.stderr,
-                    )
+                    print(f"tb: {message}", file=sys.stderr)
                 return 1
             time.sleep(0.5)
     if action == "check":
@@ -1645,6 +1669,14 @@ def cmd_pipeline(argv: list[str]) -> int:
             print(json.dumps(pipeline, ensure_ascii=False, indent=2))
         else:
             print(format_pipeline(pipeline, data_dir))
+        return 0
+    if action == "pause":
+        parser = argparse.ArgumentParser(prog="tb pipeline pause")
+        parser.add_argument("id", metavar="ID")
+        parser.add_argument("--note", default="", help="暂停原因，最多 200 字")
+        args = parser.parse_args(rest)
+        pipeline = pause_pipeline(args.id, data_dir, note=args.note)
+        print(format_pipeline(pipeline, data_dir))
         return 0
     if action == "resume":
         if len(rest) != 1:

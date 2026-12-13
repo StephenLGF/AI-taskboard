@@ -111,6 +111,29 @@ class ContractAlignmentTests(unittest.TestCase):
         self.assertNotIn('RESUME / 恢复', client)
         self.assertNotIn('从左至右按依赖层级', client)
 
+    @unittest.skipUnless(NODE, 'Node is required for progress state checks')
+    def test_pipeline_progress_colours_match_execution_state(self) -> None:
+        client = (ROOT / 'dsh-plugin' / 'client.js').read_text(encoding='utf-8')
+        helpers = client[client.index('  function allowedStepFailed('):client.index('  function stepScope(')]
+        progress = client[client.index('    function Progress('):client.index('    function GateLine(')]
+        program = helpers + progress + """
+const h = (type, props, ...children) => ({ type, props: props || {}, children });
+const assert = require('node:assert/strict');
+const running = Progress({ pipeline: { status: 'running', steps: [{ status: 'done' }, { status: 'running' }] } });
+assert.equal(running.props['data-state'], 'running');
+assert.equal(running.children[0].props.value, 1);
+assert.equal(running.children[0].props.max, 2);
+const done = Progress({ pipeline: { status: 'done', steps: [{ status: 'done' }] } });
+assert.equal(done.props['data-state'], 'done');
+assert.equal(done.children[0].props.value, 1);
+assert.equal(done.children[0].props.max, 1);
+"""
+        subprocess.run([NODE, '--eval', program], check=True, timeout=10)
+        for state, colour in (('running', '--tb-color-info'), ('done', '--tb-color-success')):
+            for browser in ('::-webkit-progress-value', '::-moz-progress-bar'):
+                selector = f'.tbc-progress[data-state={state}] progress{browser}'
+                self.assertIn(selector + ' { background: var(' + colour + '); }', client)
+
     @unittest.skipUnless(NODE, 'Node is required for composer key checks')
     def test_home_composer_enter_sends_and_empty_click_is_explained(self) -> None:
         source = (ROOT / 'dsh-plugin' / 'client.js').read_text(encoding='utf-8')

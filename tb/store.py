@@ -572,6 +572,10 @@ def claim_next(
         pending = list(iter_tasks(data_dir, tier=chosen_tier, status="pending"))
         if not external:
             pending = [task for task in pending if not is_manual_task(task)]
+        if pending:
+            from tb.pipeline import shared_worktree_claim_blocked
+
+            pending = [task for task in pending if not shared_worktree_claim_blocked(task, data_dir)]
         if not pending:
             return None
         # One queue: arrival order, not the model tier. The tier only
@@ -821,24 +825,30 @@ def fail_task(
         return _move_task(task, "failed", data_dir)
 
 
+def cancel_task_locked(task: dict[str, Any], data_dir: Path) -> dict[str, Any]:
+    """Mark a finished attempt canceled. Caller must already hold the data lock."""
+    if task["status"] in {"done", "failed", "canceled"}:
+        raise ValueError(f"task {task['id']} is already {task['status']}")
+    if task["status"] == "needs_input":
+        from tb.step_input import close_locked
+
+        close_locked(task, data_dir)
+    task["finished_at"] = now_iso()
+    return _move_task(task, "canceled", data_dir)
+
+
 def cancel_task(task_id: str, data_dir: Path = DATA_DIR) -> dict[str, Any]:
     with FileLock(data_dir):
         task = find_task(task_id, data_dir)
         if not task:
             raise FileNotFoundError(task_id)
-        if task["status"] in {"done", "failed", "canceled"}:
-            raise ValueError(f"task {task_id} is already {task['status']}")
-        if task["status"] == "needs_input":
-            from tb.step_input import close_locked
-
-            close_locked(task, data_dir)
-        task["finished_at"] = now_iso()
-        canceled = _move_task(task, "canceled", data_dir)
+        canceled = cancel_task_locked(task, data_dir)
         pipeline_id = task.get("pipeline_id")
         needs_settle = bool(
             pipeline_id
             or isinstance(task.get("plan"), dict)
             or isinstance(task.get("review_of"), dict)
+            or isinstance(task.get("workspace_decision_of"), dict)
         )
     # State fencing happens before signaling, so a late response cannot win the race.
     from tb.dsh import cancel_execution

@@ -15,8 +15,8 @@ from typing import Any
 
 from tb.config import (
     load_config,
+    persisted_task_executor,
     resolve_api_key,
-    task_executor,
     worker_concurrency,
     worker_config,
 )
@@ -467,7 +467,7 @@ def resolve_task_config(task: dict[str, Any], config: dict[str, Any]) -> dict[st
     """Resolve the execution route for one task from its requested executor."""
     tier = str(task["tier"])
     explicit = task.get("executor")
-    return worker_config(config, tier, task_executor(explicit))
+    return worker_config(config, tier, persisted_task_executor(explicit))
 
 
 def _capacity_limited(exc: BaseException) -> bool:
@@ -549,21 +549,56 @@ def _readonly_violation(before: dict[str, list[int]] | None, workspace: Any) -> 
     return f"只读任务违反约束，修改了工作区文件: {preview}{more}"
 
 
+def _workspace_request(task: dict[str, Any], result: ExecutionResult) -> dict[str, Any] | None:
+    if not task.get("pipeline_id"):
+        return None
+    from tb.workspace_requests import from_final
+
+    return result.workspace_request if result.workspace_request is not None else from_final(result.text)
+
+
 def _execute_with_accept_retry(
     task: dict[str, Any],
     task_cfg: dict[str, Any],
     data_dir: Path,
 ) -> tuple[ExecutionResult, Any, int]:
     """Run one task and retry with exact acceptance error feedback when rejected."""
+    provider = str(task_cfg.get("provider") or "").strip().lower()
+    label = "Claude Code CLI" if provider == "claude_cli" else "DSH"
+    raw_timeout = task.get("timeout_seconds")
+    if raw_timeout is None:
+        raw_timeout = task_cfg.get("dsh_timeout_seconds")
+    timeout_budget = float(raw_timeout) if raw_timeout is not None else 0.0
+    deadline = time.monotonic() + timeout_budget if timeout_budget > 0 else None
+
+    def execute_within_budget(attempt: dict[str, Any]) -> ExecutionResult:
+        if deadline is None:
+            return execute_task(attempt, task_cfg, data_dir)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"{label} 执行超过 {timeout_budget:g} 秒（含验收重试）")
+        bounded = dict(attempt)
+        # Acceptance retries share the task's original budget instead of each
+        # starting another full DSH/Claude timeout window.
+        bounded["timeout_seconds"] = remaining
+        try:
+            return execute_task(bounded, task_cfg, data_dir)
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"{label} 执行超过 {timeout_budget:g} 秒（含验收重试）"
+            ) from exc
+
     readonly_before: dict[str, list[int]] | None = None
     if task.get("readonly") and task.get("workspace"):
         from tb.changes import snapshot as snapshot_changes
 
         readonly_before = snapshot_changes(task["workspace"])
-    result = execute_task(task, task_cfg, data_dir)
+    result = execute_within_budget(task)
     readonly_error = _readonly_violation(readonly_before, task.get("workspace"))
     if readonly_error is not None:
         return result, readonly_error, 0
+    if _workspace_request(task, result) is not None:
+        return result, _UNCHECKED, 0
     if result.input_request is not None:
         return result, _UNCHECKED, 0
     if task.get("input_enabled"):
@@ -598,10 +633,12 @@ def _execute_with_accept_retry(
             f"accept retry {retries}/{limit} for {task['id']}: {error.splitlines()[0][:200]}",
             data_dir,
         )
-        result = execute_task(task, task_cfg, data_dir)
+        result = execute_within_budget(task)
         readonly_error = _readonly_violation(readonly_before, task.get("workspace"))
         if readonly_error is not None:
             return result, readonly_error, retries
+        if _workspace_request(task, result) is not None:
+            return result, _UNCHECKED, retries
         if result.input_request is not None:
             return result, _UNCHECKED, retries
         if task.get("input_enabled"):
@@ -624,6 +661,14 @@ def _finish_execution(
     metadata = result.metadata()
     if accept_retries > 0:
         metadata["accept_retries"] = accept_retries
+    request = _workspace_request(task, result)
+    if request is not None:
+        from tb.workspace_requests import park
+
+        return park(
+            task, request, metadata, data_dir,
+            side_effect_free=(result.tool_calls == 0 or result.side_effect_free is True),
+        )
     if result.input_request is not None or task.get("input_enabled"):
         from tb.step_input import from_final, park
 

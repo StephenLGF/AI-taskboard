@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -11,13 +12,14 @@ from typing import Any
 
 from tb.attachments import attachment_context
 from tb.changes import diff, snapshot
-from tb.config import task_executor
+from tb.config import persisted_task_executor, task_executor
 from tb.drift import drift_report
 from tb.paths import DATA_DIR, TIERS, ensure_layout, pipelines_dir
 from tb.store import (
     FileLock,
     TaskStateConflict,
     atomic_write_text,
+    cancel_task_locked,
     create_task,
     find_task,
     iter_tasks,
@@ -27,6 +29,13 @@ from tb.store import (
     write_task_file,
 )
 from tb.task_policy import MAX_INLINE_ARTIFACT_CHARS, validate_task_prompt
+from tb.work_scope import (
+    items_block,
+    normalize_items,
+    scaled_pipeline_title,
+    scaled_title,
+    validate_bounded_prompt,
+)
 
 ACCEPT_TYPES = ("text", "contains", "fields", "command")
 GATE_TYPES = ("command", "files")
@@ -279,11 +288,17 @@ def delete_pipeline(pipeline_id: str, data_dir: Path = DATA_DIR) -> dict[str, An
             belongs_to_plan = isinstance(plan, dict) and plan.get("pipeline_id") == pipeline_id
             review = task.get("review_of")
             belongs_to_review = isinstance(review, dict) and review.get("pipeline_id") == pipeline_id
+            workspace_decision = task.get("workspace_decision_of")
+            belongs_to_workspace_decision = (
+                isinstance(workspace_decision, dict)
+                and workspace_decision.get("pipeline_id") == pipeline_id
+            )
             if (
                 task.get("pipeline_id") != pipeline_id
                 and str(task.get("id")) not in step_task_ids
                 and not belongs_to_plan
                 and not belongs_to_review
+                and not belongs_to_workspace_decision
             ):
                 continue
             tasks.append(task)
@@ -376,13 +391,23 @@ def retry_pipeline(
     *,
     tier: str | None = None,
     queue: str | None = None,
+    timeout_seconds: int | float | None = None,
 ) -> dict[str, Any]:
     """Run the pipeline again, leaving steps that already succeeded.
 
     ``queue=`` remains accepted as the migration-period alias for ``tier=``;
-    only ``tier`` is written back to the step and the task.
+    only ``tier`` is written back to the step and the task. An explicit
+    ``timeout_seconds`` applies only to failed steps that get a new execution;
+    omitting it preserves each step's existing execution budget.
     """
     chosen_tier = _normalize_tier(tier, queue)
+    if timeout_seconds is not None and (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or not math.isfinite(timeout_seconds)
+        or timeout_seconds <= 0
+    ):
+        raise ValueError("timeout_seconds 必须是大于 0 的有限数值")
     from tb.store import requeue_task_locked
 
     settle_again = []
@@ -408,6 +433,15 @@ def retry_pipeline(
                 settle_again.append(task["id"])
                 continue
             if task is not None and task["status"] not in {"pending", "running"}:
+                # Direct requeues bypass _enqueue_ready; retain the Pipeline's
+                # current policy on the task consumed by the Worker.
+                task["max_tool_calls"] = _tool_budget(pipeline) or None
+                task["tool_budget_mode"] = _tool_budget_mode(pipeline)
+                if timeout_seconds is not None:
+                    # requeue_task_locked writes this same task record before
+                    # releasing the queue lock, preserving both id and budget.
+                    task["timeout_seconds"] = timeout_seconds
+                    step["timeout_seconds"] = timeout_seconds
                 updated = requeue_task_locked(
                     task,
                     data_dir,
@@ -419,6 +453,9 @@ def retry_pipeline(
                 step["task_id"] = updated["id"]
                 step["status"] = "queued"
             else:
+                if timeout_seconds is not None:
+                    # _enqueue_ready copies this to a genuinely new child task.
+                    step["timeout_seconds"] = timeout_seconds
                 if step.get("error"):
                     step["retry_feedback"] = {
                         "attempt": int((step.get("retry_feedback") or {}).get("attempt") or 0) + 1,
@@ -434,15 +471,15 @@ def retry_pipeline(
             # A requeued task never goes through _enqueue_ready, so take the
             # baseline here; otherwise a retried step reports changes=None.
             if step.get("status") == "queued" and step.get("task_id") not in settle_again:
-                workspace = (step.get("worktree") or {}).get("path") or step["workspace"]
+                workspace = _execution_workspace(pipeline, step)
                 step["baseline"] = snapshot(workspace)
         _refresh_status(pipeline)
         if not settle_again:
             if pipeline["status"] != "done":
                 _enqueue_ready(pipeline, data_dir)
                 _refresh_status(pipeline)
-            if any(step.get("worktree") for step in pipeline["steps"]):
-                _run_gate(pipeline, data_dir)
+            # Shared all-done pipelines have no next task to trigger the gate.
+            _run_gate(pipeline, data_dir)
         pipeline["updated_at"] = now_iso()
         _save(pipeline, data_dir)
     for task_id in settle_again:
@@ -507,8 +544,9 @@ def _apply_step_review_locked(
     )
     if missing:
         raise TaskStateConflict("缺少交付物: " + ", ".join(missing))
-    if step.get("worktree"):
-        error = _integrate_step(step, task, files)
+    worktree_view = _execution_worktree(pipeline, step)
+    if worktree_view:
+        error = _integrate_step(step, task, files, worktree_view, pipeline)
         if error:
             _save(pipeline, data_dir)
             raise TaskStateConflict(error)
@@ -539,7 +577,10 @@ def reconcile_state(data_dir: Path = DATA_DIR, *, autostart: bool = True) -> lis
     from tb.brain import settle_plan
     from tb.review import settle_review
     from tb.store import iter_tasks
+    from tb.workspace_requests import coordinate as coordinate_workspace_requests
+    from tb.workspace_requests import settle_workspace_decision
 
+    coordinate_workspace_requests(data_dir, autostart=autostart)
     settled: list[str] = []
     terminal = {"done", "failed", "canceled"}
     by_id: dict[str, dict[str, Any]] = {}
@@ -550,6 +591,10 @@ def reconcile_state(data_dir: Path = DATA_DIR, *, autostart: bool = True) -> lis
                 by_id[task_id] = task
 
     for task_id, task in list(by_id.items()):
+        if isinstance(task.get("workspace_decision_of"), dict):
+            if settle_workspace_decision(task, data_dir, autostart=autostart):
+                settled.append(task_id)
+            continue
         plan = task.get("plan")
         if isinstance(plan, dict) and plan.get("status") == "planning":
             settle_plan(task_id, data_dir)
@@ -606,13 +651,92 @@ def reconcile_allowed_failures(pipeline_id: str, data_dir: Path = DATA_DIR, *, a
         _autostart(pipeline, data_dir)
 
 
+def _step_is_active(step: dict[str, Any]) -> bool:
+    if step.get("status") in {"queued", "running", "needs_input", "input_blocked"}:
+        return True
+    for review in step.get("reviews") or []:
+        if review.get("status") in {"pending", "running"}:
+            return True
+    for item in step.get("supervision") or []:
+        if item.get("status") in {"pending", "running"}:
+            return True
+    return False
+
+
+def _pause_is_requested(pipeline: dict[str, Any]) -> bool:
+    return isinstance(pipeline.get("pause"), dict)
+
+
+def pause_pipeline(
+    pipeline_id: str,
+    data_dir: Path = DATA_DIR,
+    *,
+    note: str = "",
+    autostart: bool = False,
+) -> dict[str, Any]:
+    """Stop scheduling new work and cancel not-yet-claimed step tasks.
+
+    Running attempts are allowed to settle.  The pipeline reports ``pausing``
+    until they finish, then ``paused``.  While paused, revisions can replace
+    waiting work without racing a live attempt.
+    """
+    if len(str(note or "")) > MAX_GOAL_CHECK_NOTE:
+        raise ValueError(f"暂停说明不能超过 {MAX_GOAL_CHECK_NOTE} 字")
+    with FileLock(data_dir):
+        pipeline = _load_locked(pipeline_id, data_dir)
+        if pipeline.get("status") == "done":
+            raise ValueError("流水线已完成，不能暂停")
+        if _pause_is_requested(pipeline):
+            return pipeline
+        pipeline["pause"] = {
+            "requested_at": now_iso(),
+            "note": str(note or "").strip(),
+        }
+        cancelled = 0
+        for step in pipeline["steps"]:
+            if step.get("status") != "queued":
+                continue
+            task_id = step.get("task_id")
+            task = find_task(str(task_id), data_dir) if task_id else None
+            if task is not None and task.get("status") != "pending":
+                # A running attempt is never rewritten; pause waits for it.
+                continue
+            if task is not None:
+                cancel_task_locked(task, data_dir)
+                cancelled += 1
+            # No unclaimed attempt remains; resume will create a fresh one.
+            step["status"] = "waiting"
+            step["task_id"] = None
+            step["error"] = None
+        pipeline["pause"]["cancelled_tasks"] = cancelled
+        _refresh_status(pipeline)
+        pipeline["updated_at"] = now_iso()
+        _save(pipeline, data_dir)
+    if autostart:
+        _autostart(pipeline, data_dir)
+    return pipeline
+
+
 def resume_pipeline(pipeline_id: str, data_dir: Path = DATA_DIR) -> dict[str, Any]:
     from tb.review import settle_review
     from tb.step_input import coordinate
+    from tb.workspace_requests import coordinate as coordinate_workspace_requests
 
     coordinate(data_dir, pipeline_id, autostart=True)
+    coordinate_workspace_requests(data_dir, autostart=False)
     with FileLock(data_dir):
         pipeline = _load_locked(pipeline_id, data_dir)
+        if _pause_is_requested(pipeline):
+            pause = dict(pipeline["pause"])
+            pause["resumed_at"] = now_iso()
+            history = list(pipeline.get("pause_history") or [])
+            history.append(pause)
+            pipeline["pause_history"] = history[-20:]
+            pipeline.pop("pause", None)
+            _enqueue_ready(pipeline, data_dir)
+            _refresh_status(pipeline)
+            pipeline["updated_at"] = now_iso()
+            _save(pipeline, data_dir)
         recovered = False
         for step in pipeline["steps"]:
             if step.get("status") != "rejected" or not _legacy_scope_rejection(step):
@@ -632,14 +756,19 @@ def resume_pipeline(pipeline_id: str, data_dir: Path = DATA_DIR) -> dict[str, An
                 task = find_task(str(review["task_id"]), data_dir)
                 if task and task.get("status") in {"done", "failed", "canceled"}:
                     settle_review(str(review["task_id"]), data_dir)
-    return load_pipeline(pipeline_id, data_dir)
+    current = load_pipeline(pipeline_id, data_dir)
+    _autostart(current, data_dir)
+    return current
 
 
 def on_task_settled(task_id: str, data_dir: Path = DATA_DIR, *, autostart: bool = True) -> None:
     # Review settlement records the verdict and advances an accepted step itself.
     from tb.review import settle_review
+    from tb.workspace_requests import settle_workspace_decision
 
     supervisor_task = find_task(task_id, data_dir)
+    if supervisor_task and settle_workspace_decision(supervisor_task, data_dir, autostart=autostart):
+        return
     if supervisor_task and _settle_supervision(supervisor_task, data_dir):
         return
     if settle_review(task_id, data_dir, autostart=autostart):
@@ -655,7 +784,18 @@ def on_task_settled(task_id: str, data_dir: Path = DATA_DIR, *, autostart: bool 
                     and step.get("status") not in {"done", "rejected", "failed", "canceled"}):
                 old_status = step["status"]
                 if task.get("input_enabled"):
-                    step["open_questions"] = [task["input_wait"]["id"]] if task["status"] == "needs_input" else []
+                    # A workspace request parks in needs_input without an
+                    # input_wait; only an actual step question belongs in the
+                    # open-question list.
+                    input_wait = task.get("input_wait")
+                    step["open_questions"] = (
+                        [str(input_wait["id"])]
+                        if (task["status"] == "needs_input"
+                            and isinstance(input_wait, dict)
+                            and input_wait.get("id")
+                            and not task.get("workspace_wait"))
+                        else []
+                    )
                     pipeline["open_questions"] = [qid for item in pipeline["steps"]
                                                   for qid in item.get("open_questions", [])]
                 if task["status"] in {"pending", "running", "needs_input", "input_blocked"}:
@@ -721,13 +861,21 @@ def on_task_settled(task_id: str, data_dir: Path = DATA_DIR, *, autostart: bool 
                     used, budget_error = _budget_error(pipeline, task)
                     if used is not None:
                         step["tool_calls"] = used
+                    if budget_error:
+                        step["tool_budget_diagnostic"] = budget_error
+                    else:
+                        step.pop("tool_budget_diagnostic", None)
                     # The tool budget is a live guard, not a second acceptance
-                    # rule: only a step that failed to execute at all is
-                    # explained by the overrun.  A result that passed 验收 keeps
+                    # rule: only an explicitly hard step that failed to execute
+                    # is explained by the overrun. A result that passed 验收 keeps
                     # its verdict, and a rejected result keeps the acceptance
-                    # feedback the retry needs (the overrun stays visible as
-                    # tool_calls/budget).
-                    if budget_error and step["status"] == "failed":
+                    # feedback the retry needs. Warn mode records the diagnostic
+                    # without replacing either outcome.
+                    if (
+                        budget_error
+                        and step["status"] == "failed"
+                        and _tool_budget_mode(pipeline) == "hard"
+                    ):
                         step["error"] = budget_error
                     pipeline["digest"] = _digest(pipeline)
                     if step["status"] in {"done", "rejected"} and isinstance(step.get("baseline"), dict):
@@ -735,12 +883,13 @@ def on_task_settled(task_id: str, data_dir: Path = DATA_DIR, *, autostart: bool 
                             step,
                             task.get("workspace") or step.get("workspace"),
                         )
-                    if step["status"] in {"done", "rejected"} and step.get("worktree"):
-                        _record_worktree_paths(step)
+                    worktree_view = _execution_worktree(pipeline, step)
+                    if step["status"] in {"done", "rejected"} and worktree_view:
+                        _record_worktree_paths(step, worktree_view)
                     if step["status"] in {"done", "rejected"}:
                         _record_scope(step)
-                    if step["status"] == "done" and step.get("worktree"):
-                        error = _integrate_step(step, task, files)
+                    if step["status"] == "done" and worktree_view:
+                        error = _integrate_step(step, task, files, worktree_view, pipeline)
                         if error:
                             step["status"] = "rejected"
                             step["error"] = error
@@ -750,7 +899,7 @@ def on_task_settled(task_id: str, data_dir: Path = DATA_DIR, *, autostart: bool 
                         _refresh_status(pipeline)
                     _run_gate(pipeline, data_dir)
                     spawned = None
-                    if step["status"] == "done":
+                    if step["status"] == "done" and not _pause_is_requested(pipeline):
                         spawned = _spawn_supervisor(pipeline, step, task, data_dir)
                     pipeline["updated_at"] = now_iso()
                     _save(pipeline, data_dir)
@@ -817,9 +966,10 @@ def preview_step_acceptance(task: dict[str, Any], result: str, data_dir: Path = 
         _files, missing = _deliverable_files(workspace, list(step["deliverables"]))
         if missing:
             return "缺少交付物: " + ", ".join(missing)
-    if step.get("worktree"):
+    worktree_view = _execution_worktree(pipeline, step)
+    if worktree_view:
         try:
-            return _worktree_scope_error(step)
+            return _worktree_scope_error(step, worktree_view)
         except _WorktreeError as exc:
             return f"无法检查 worktree: {exc}"
     return None
@@ -1048,12 +1198,27 @@ def format_pipeline(pipeline: dict[str, Any], data_dir: Path = DATA_DIR) -> str:
         if step.get("needs") and status == "waiting":
             needs = "  needs " + ", ".join(step["needs"])
         lines.append(f"  {step['id']:<24} {status:<10} {tier:<5} {task}{needs}")
+        details = []
+        if step.get("title") and step["title"] != step["id"]:
+            details.append(f"标题: {step['title']}")
+        if step.get("items"):
+            details.append(f"规模: {len(step['items'])} 项")
+        if details:
+            lines.append("    " + " | ".join(details))
         if is_allowed_step_failure(step):
             lines.append("    失败不阻塞流水线")
         if step.get("tool_calls") is not None and budget:
             used = int(step["tool_calls"])
-            over = "（超预算，仅提示）" if used > budget else ""
+            over = ""
+            if used > budget:
+                over = (
+                    "（超预算，已截停）"
+                    if _tool_budget_mode(pipeline) == "hard"
+                    else "（超预算，仅提示）"
+                )
             lines.append(f"    工具调用: {used}/{budget}{over}")
+        if step.get("tool_budget_diagnostic"):
+            lines.append(f"    工具预算诊断: {step['tool_budget_diagnostic']}")
         if status == "done" and step.get("summary"):
             lines.append(f"    摘要: {str(step['summary'])[:160]}")
         judgement = (step.get("supervision") or [{}])[-1] if step.get("supervision") else {}
@@ -1066,6 +1231,13 @@ def format_pipeline(pipeline: dict[str, Any], data_dir: Path = DATA_DIR) -> str:
             wait = current.get("input_wait")
             if wait:
                 lines.append(f"    {wait['id']} until {wait['expires_at']}: {wait['question']}")
+            workspace_wait = current.get("workspace_wait")
+            if workspace_wait:
+                request = workspace_wait.get("request") or {}
+                lines.append(
+                    f"    {workspace_wait['id']} 等待父级工作区决策: "
+                    f"{str(request.get('reason') or '')[:160]}"
+                )
         if step.get("error") and status in {"rejected", "failed", "canceled", "input_blocked"}:
             lines.append(f"    {step['error']}")
     drift = pipeline.get("drift") or []
@@ -1143,6 +1315,7 @@ def _compile(doc: dict[str, Any], *, pipeline_id: str | None = None) -> dict[str
         raise ValueError("流水线需要 workspace：请指定实际要修改的目录，TB 不再猜测工作目录")
     default_workspace = workspace
     steps = [_compile_step(item, default_workspace) for item in raw_steps]
+    title = scaled_pipeline_title(title, steps)
     ids = [step["id"] for step in steps]
     if len(ids) != len(set(ids)):
         raise ValueError("步骤 id 重复")
@@ -1166,8 +1339,8 @@ def _compile(doc: dict[str, Any], *, pipeline_id: str | None = None) -> dict[str
     open_questions = normalize_open_questions(doc.get("open_questions"))
     accept = _normalize_gate_accept(doc.get("accept"))
     isolation = str(doc.get("isolation") or "shared")
-    if isolation not in {"shared", "worktree"}:
-        raise ValueError("流水线 isolation 只能是 shared 或 worktree")
+    if isolation not in {"shared", "worktree", "shared_worktree"}:
+        raise ValueError("流水线 isolation 只能是 shared、worktree 或 shared_worktree")
     now = now_iso()
     resolved_primary = str(Path(workspace).expanduser().resolve())
     if isolation == "worktree":
@@ -1177,6 +1350,12 @@ def _compile(doc: dict[str, Any], *, pipeline_id: str | None = None) -> dict[str
             [resolved_primary]
             + [step["workspace"] for step in steps if step.get("mode") != "read"]
         )
+    if isolation == "shared_worktree":
+        _require_git_workspaces([resolved_primary])
+        if any(step["workspace"] != resolved_primary for step in steps):
+            raise ValueError("shared_worktree 要求所有步骤使用 Pipeline 的同一主工作目录")
+        if any(step.get("allow_failure") and step.get("mode") != "read" for step in steps):
+            raise ValueError("shared_worktree 的写步骤不允许 allow_failure；失败必须保留现场并阻塞")
     all_workspaces = [resolved_primary]
     for raw_ws in doc.get("workspaces") or []:
         if isinstance(raw_ws, str) and raw_ws.strip():
@@ -1197,9 +1376,13 @@ def _compile(doc: dict[str, Any], *, pipeline_id: str | None = None) -> dict[str
         "open_questions": open_questions,
         "supplements_ref": normalize_supplements_ref(doc.get("supplements_ref")),
         "isolation": isolation,
+        "worktree": None,
+        "worktree_meta": None,
+        "workspace_requests": [],
         "goal": str(doc.get("goal") or title).strip(),
         "digest": [],
         "max_step_tool_calls": _tool_budget({"max_step_tool_calls": doc.get("max_step_tool_calls")}),
+        "tool_budget_mode": _tool_budget_mode(doc),
         "supervise": bool(doc.get("supervise")),
         "supervise_tier": _supervise_tier(doc.get("supervise_tier")),
         "workspace": resolved_primary,
@@ -1224,6 +1407,12 @@ def _compile_step(item: Any, default_workspace: str | Path | None = None) -> dic
     prompt = str(item.get("prompt") or "").strip()
     if not title or not prompt:
         raise ValueError(f"{step_id} 需要 title 和 prompt")
+    items = normalize_items(item.get("items"), step_id)
+    validate_bounded_prompt(prompt, items, step_id)
+    title = scaled_title(title, items)
+    scope = items_block(items)
+    if scope and scope not in prompt:
+        prompt = scope + prompt
     validate_task_prompt(prompt, label=f"{step_id} prompt")
     if "tier" in item and "queue" in item and item["tier"] != item["queue"]:
         raise ValueError(f"{step_id} 的 tier 与 queue 别名不一致")
@@ -1284,6 +1473,7 @@ def _compile_step(item: Any, default_workspace: str | Path | None = None) -> dic
         "tier": tier,
         "executor": executor,
         "prompt": prompt,
+        "items": items,
         "needs": list(needs),
         "accept": accept,
         "open_questions": open_questions,
@@ -1326,9 +1516,85 @@ def _reject_cycles(steps: list[dict[str, Any]]) -> None:
         walk(step["id"])
 
 
+def _shared_worktree_full(pipeline: dict[str, Any]) -> dict[str, Any]:
+    record = dict(pipeline.get("worktree") or {})
+    record.update(pipeline.get("worktree_meta") or {})
+    return record
+
+
+def _execution_worktree(pipeline: dict[str, Any], step: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the per-step commit view, distinguishing approved isolation."""
+    if isinstance(step.get("worktree"), dict):
+        return _worktree_full(step)
+    if pipeline.get("isolation") != "shared_worktree" or step.get("mode") == "read":
+        return None
+    if not pipeline.get("worktree") or not step.get("start_commit"):
+        return None
+    return {**_shared_worktree_full(pipeline), "base": step["start_commit"]}
+
+
+def _execution_workspace(pipeline: dict[str, Any], step: dict[str, Any]) -> str:
+    if isinstance(step.get("worktree"), dict) and step["worktree"].get("path"):
+        return str(step["worktree"]["path"])
+    if pipeline.get("isolation") == "shared_worktree" and pipeline.get("worktree"):
+        return str(pipeline["worktree"]["path"])
+    return str(step["workspace"])
+
+
+def _ensure_shared_worktree(pipeline: dict[str, Any], data_dir: Path) -> None:
+    if pipeline.get("isolation") != "shared_worktree" or pipeline.get("worktree"):
+        return
+    path = data_dir / "worktrees" / pipeline["id"] / "shared"
+    prepared = _prepare_worktree(
+        pipeline["workspace"], path, f"tb/{pipeline['id']}/shared",
+    )
+    pipeline["worktree"] = {key: prepared[key] for key in ("path", "branch", "base")}
+    pipeline["worktree_meta"] = {
+        key: prepared[key] for key in ("target", "target_branch", "common_dir")
+    }
+
+
+def _shared_activity_conflict(
+    pipeline: dict[str, Any], candidate: dict[str, Any], *, claiming: bool = False,
+) -> bool:
+    """Read-read may overlap; a write is exclusive with every shared step."""
+    if pipeline.get("isolation") != "shared_worktree":
+        return False
+    active_statuses = {"queued", "running", "needs_input"}
+    candidate_write = candidate.get("mode") != "read"
+    for other in pipeline.get("steps") or []:
+        if other.get("id") == candidate.get("id") or other.get("status") not in active_statuses:
+            continue
+        # During claim, queued includes running because the step is settled only
+        # after execution.  This deliberately closes the direct-requeue bypass.
+        if candidate_write or other.get("mode") != "read":
+            return True
+    return False
+
+
+def shared_worktree_claim_blocked(task: dict[str, Any], data_dir: Path) -> bool:
+    """Apply the same lock to normal enqueue, retry, and external claims."""
+    pipeline_id = str(task.get("pipeline_id") or "")
+    if not pipeline_id:
+        return False
+    try:
+        pipeline = _load_locked(pipeline_id, data_dir)
+    except FileNotFoundError:
+        return False
+    if pipeline.get("isolation") != "shared_worktree":
+        return False
+    step = _step(pipeline, str(task.get("step_id") or ""))
+    if step is None or step.get("task_id") != task.get("id"):
+        return False
+    return _shared_activity_conflict(pipeline, step, claiming=True)
+
+
 def _enqueue_ready(pipeline: dict[str, Any], data_dir: Path) -> None:
     from tb.step_input import task_options
 
+    if _pause_is_requested(pipeline):
+        return
+    _ensure_shared_worktree(pipeline, data_dir)
     ready = {step["id"] for step in pipeline["steps"] if _step_satisfies_dependency(step)}
     artifacts = {step["id"]: step.get("artifact") or "" for step in pipeline["steps"] if step["status"] == "done"}
     artifacts.update(
@@ -1349,6 +1615,8 @@ def _enqueue_ready(pipeline: dict[str, Any], data_dir: Path) -> None:
         if step["status"] != "waiting":
             continue
         if any(need not in ready for need in step["needs"]):
+            continue
+        if _shared_activity_conflict(pipeline, step):
             continue
         prompt = _parent_context(pipeline, step) + _with_artifacts(
             step["prompt"], step["needs"], artifacts, files, changes
@@ -1380,9 +1648,16 @@ def _enqueue_ready(pipeline: dict[str, Any], data_dir: Path) -> None:
                         artifacts[step["id"]] = "上游状态：failed（允许失败，无已验收产物）"
                     continue
             workspace = step["worktree"]["path"]
+        elif pipeline.get("isolation") == "shared_worktree":
+            workspace = _execution_workspace(pipeline, step)
+            if step.get("mode") != "read":
+                if isinstance(step.get("worktree"), dict):
+                    step["start_commit"] = step["worktree"]["base"]
+                else:
+                    step["start_commit"] = _git_output(workspace, "rev-parse", "HEAD")
         step["baseline"] = snapshot(workspace)
         accept = dict(step.get("accept") or {"type": "text"})
-        if step.get("worktree") and accept.get("cwd"):
+        if accept.get("cwd") and workspace != step["workspace"]:
             cwd = Path(accept["cwd"]).expanduser().resolve()
             if cwd.is_relative_to(step["workspace"]):
                 accept["cwd"] = str(Path(workspace) / cwd.relative_to(step["workspace"]))
@@ -1394,11 +1669,14 @@ def _enqueue_ready(pipeline: dict[str, Any], data_dir: Path) -> None:
             "workspace": workspace,
             "timeout_seconds": step.get("timeout_seconds"),
             "max_tool_calls": _tool_budget(pipeline) or None,
+            "tool_budget_mode": _tool_budget_mode(pipeline),
             "accept": accept,
             **({"retry_feedback": retry_feedback} if isinstance(retry_feedback, dict) else {}),
         }
         if step.get("executor") is not None:
-            step_meta["executor"] = task_executor(step.get("executor"))
+            # _compile() already rejected unsupported values on new input.
+            # Only persisted work may still name the removed AGY executor.
+            step_meta["executor"] = persisted_task_executor(step.get("executor"))
         if step.get("mode") in ("read", "write"):
             step_meta["mode"] = step["mode"]
         if step.get("allow_failure"):
@@ -1582,12 +1860,42 @@ def _unmerged_paths(target: Any) -> list[str]:
     )
 
 
+def _merge_shared_worktree(pipeline: dict[str, Any]) -> tuple[list[dict[str, Any]], str | None]:
+    """Merge the shared branch once; isolated commits were adopted earlier."""
+    target = str(pipeline["workspace"])
+    worktree = _shared_worktree_full(pipeline)
+    try:
+        _worktree_verify_workspace(target, worktree["common_dir"])
+        expected = worktree.get("target_branch")
+        if expected and _git_output(target, "symbolic-ref", "HEAD") != expected:
+            raise _WorktreeError(f"目标工作目录需要签出 {expected}: {target}")
+        branch = str(worktree["branch"])
+        # Resolve through the common repository so gate retries still work after
+        # the physical checkout has been cleaned up.
+        commit = _git_output(target, "rev-parse", branch)
+        result = _git(target, "merge", "--no-ff", branch, "-m", f"tb merge {pipeline['id']}/shared")
+    except _WorktreeError as exc:
+        return [], f"无法合并共享工作区: {exc}"
+    if result.returncode != 0:
+        if _merge_in_progress(target):
+            files = _unmerged_paths(target)
+            _git(target, "merge", "--abort")
+            return [], "合并冲突: " + ("、".join(files) if files else "无法识别冲突文件")
+        detail = (result.stderr or result.stdout).strip()
+        return [], f"共享工作区合并失败: {detail[-1000:]}"
+    return [{"step": "shared", "branch": branch, "commit": commit}], None
+
+
 def _worktree_paths(pipeline: dict[str, Any]) -> list[str]:
-    return [
+    paths = []
+    if isinstance(pipeline.get("worktree"), dict) and pipeline["worktree"].get("path"):
+        paths.append(str(Path(pipeline["worktree"]["path"])))
+    paths.extend(
         str(Path(step["worktree"]["path"]))
         for step in pipeline.get("steps") or []
         if isinstance(step.get("worktree"), dict) and step["worktree"].get("path")
-    ]
+    )
+    return list(dict.fromkeys(paths))
 
 
 def _registered_worktrees(target: Any) -> set[str]:
@@ -1617,11 +1925,14 @@ def _verify_worktree_commits(pipeline: dict[str, Any]) -> str | None:
     """Every finished write step's commit must now be reachable from main HEAD."""
     target = str(pipeline["workspace"])
     for step in pipeline.get("steps") or []:
-        if step.get("status") != "done" or not isinstance(step.get("worktree"), dict):
+        if step.get("status") != "done":
             continue
         commit = step.get("commit")
         if not commit:
-            return f"步骤 {step['id']} 的提交没有并入主工作区"
+            if isinstance(step.get("worktree"), dict) or pipeline.get("isolation") == "shared_worktree":
+                if step.get("mode") != "read":
+                    return f"步骤 {step['id']} 的提交没有并入主工作区"
+            continue
         result = _git(target, "merge-base", "--is-ancestor", str(commit), "HEAD")
         if result.returncode != 0:
             return f"步骤 {step['id']} 的提交没有并入主工作区"
@@ -1631,14 +1942,18 @@ def _verify_worktree_commits(pipeline: dict[str, Any]) -> str | None:
 def _finalize_worktrees(pipeline: dict[str, Any], data_dir: Path) -> str | None:
     """Merge worktree results, verify ancestry, and clean up before the gate."""
     if not any(isinstance(step.get("worktree"), dict) for step in pipeline.get("steps") or []):
-        return None
+        if not isinstance(pipeline.get("worktree"), dict):
+            return None
     retained = {
         str(Path(step["worktree"]["path"]))
         for step in pipeline["steps"]
         if is_allowed_step_failure(step) and isinstance(step.get("worktree"), dict)
     }
     paths = [path for path in _worktree_paths(pipeline) if path not in retained]
-    merged, error = _merge_worktree_steps(pipeline)
+    if pipeline.get("isolation") == "shared_worktree":
+        merged, error = _merge_shared_worktree(pipeline)
+    else:
+        merged, error = _merge_worktree_steps(pipeline)
     pipeline["merge"] = {"merged": merged, "merged_at": now_iso(), "leftover": paths}
     if error:
         return error
@@ -1727,11 +2042,14 @@ def _worktree_git_paths(worktree: dict[str, Any]) -> list[str]:
     return [line.strip() for line in result.stdout.splitlines() if line.strip()]
 
 
-def _record_worktree_paths(step: dict[str, Any]) -> None:
+def _record_worktree_paths(
+    step: dict[str, Any], worktree: dict[str, Any] | None = None,
+) -> None:
     """Record the paths a worktree step changed before it is committed."""
-    if not isinstance(step.get("worktree"), dict):
-        return
-    worktree = _worktree_full(step)
+    if worktree is None:
+        if not isinstance(step.get("worktree"), dict):
+            return
+        worktree = _worktree_full(step)
     try:
         paths = _worktree_changed_paths(worktree)
     except _WorktreeError:
@@ -1786,10 +2104,14 @@ def _record_scope(step: dict[str, Any]) -> None:
         step.pop("scope_outside", None)
 
 
-def _worktree_scope_error(step: dict[str, Any]) -> str | None:
+def _worktree_scope_error(
+    step: dict[str, Any], worktree: dict[str, Any] | None = None,
+) -> str | None:
     scope = step.get("scope") or []
     if scope:
-        outside = _outside_scope(scope, {"modified": _worktree_changed_paths(_worktree_full(step))})
+        if worktree is None:
+            worktree = _worktree_full(step)
+        outside = _outside_scope(scope, {"modified": _worktree_changed_paths(worktree)})
         if outside:
             return _format_scope_error(outside)
     return None
@@ -1797,14 +2119,17 @@ def _worktree_scope_error(step: dict[str, Any]) -> str | None:
 
 def _integrate_step(
     step: dict[str, Any], task: dict[str, Any], files: list[dict[str, Any]],
+    worktree: dict[str, Any] | None = None,
+    pipeline: dict[str, Any] | None = None,
 ) -> str | None:
-    worktree = _worktree_full(step)
+    if worktree is None:
+        worktree = _worktree_full(step)
     if task.get("workspace") != worktree["path"]:
         return "任务执行目录与 worktree 不匹配"
     message = f"TB {task['id']}: {step['title']}"
     step.pop("merge_pending", None)
     try:
-        error = _worktree_scope_error(step)
+        error = _worktree_scope_error(step, worktree)
         if error:
             return error
         step["merge_pending"] = True
@@ -1820,6 +2145,23 @@ def _integrate_step(
                 changes = {}
             changes["files"] = _worktree_git_paths(worktree)
             step["changes"] = changes
+        if (
+            pipeline and pipeline.get("isolation") == "shared_worktree"
+            and pipeline.get("worktree")
+            and Path(worktree["path"]) != Path(pipeline["worktree"]["path"])
+        ):
+            # An approved isolated step must become visible to downstream shared
+            # steps now, not only when the whole Pipeline reaches its final gate.
+            shared = pipeline["worktree"]
+            result = _git(
+                shared["path"], "merge", "--no-ff", source, "-m",
+                f"tb adopt {pipeline['id']}/{step['id']}",
+            )
+            if result.returncode != 0:
+                if _merge_in_progress(shared["path"]):
+                    _git(shared["path"], "merge", "--abort")
+                detail = (result.stderr or result.stdout).strip()
+                raise _WorktreeError(f"隔离步骤合回共享工作区失败: {detail[-1000:]}")
     except _WorktreeError as exc:
         return f"worktree 提交失败 ({worktree['path']}): {exc}"
     step.pop("merge_pending", None)
@@ -1894,8 +2236,18 @@ def _tool_budget(pipeline: dict[str, Any]) -> int:
         return DEFAULT_STEP_TOOL_BUDGET
 
 
+def _tool_budget_mode(pipeline: dict[str, Any]) -> str:
+    value = pipeline.get("tool_budget_mode")
+    if value is None:
+        # Missing fields on old Pipeline records must not restore hard stops.
+        return "warn"
+    if value not in ("warn", "hard"):
+        raise ValueError("tool_budget_mode 必须是 warn 或 hard")
+    return str(value)
+
+
 def _budget_error(pipeline: dict[str, Any], task: dict[str, Any]) -> tuple[int | None, str | None]:
-    """A step that exhausts its tool-call budget is stopped, not retried forever."""
+    """Return the observed count and one overrun diagnostic for this attempt."""
     budget = _tool_budget(pipeline)
     used = (task.get("execution") or {}).get("tool_calls")
     if used is None:
@@ -1905,7 +2257,16 @@ def _budget_error(pipeline: dict[str, Any], task: dict[str, Any]) -> tuple[int |
     except (TypeError, ValueError):
         return None, None
     if budget and calls > budget:
-        return calls, f"超出工具调用预算: {calls} > {budget}，任务已截停"
+        # Actual Pipeline attempts carry their identity and inherit warn-by-default,
+        # including records saved before tool_budget_mode existed. Keep the bare
+        # helper/standalone form compatible with the historical hard diagnostic.
+        if task.get("pipeline_id") or pipeline.get("id") or "tool_budget_mode" in pipeline:
+            mode = _tool_budget_mode(pipeline)
+        else:
+            mode = "hard"
+        if mode == "hard":
+            return calls, f"超出工具调用预算: {calls} > {budget}，任务已截停"
+        return calls, f"超出工具调用预算: {calls} > {budget}，告警模式继续执行"
     return calls, None
 
 
@@ -1962,7 +2323,7 @@ def _spawn_supervisor(
             "task_id": task["id"],
             "attempt_id": attempt,
         },
-        "workspace": step.get("workspace"),
+        "workspace": _execution_workspace(pipeline, step),
         "accept": _supervisor_accept(),
     }
     tier = str(pipeline.get("supervise_tier") or "mid")
@@ -2016,6 +2377,9 @@ def _settle_supervision(task: dict[str, Any], data_dir: Path) -> bool:
                 "note": entry["summary"] or "监督者判定已偏离目标",
                 "at": now_iso(),
             })
+        if _pause_is_requested(pipeline):
+            # The supervisor was the last active attempt; pause can settle now.
+            _refresh_status(pipeline)
         pipeline["updated_at"] = now_iso()
         _save(pipeline, data_dir)
     return True
@@ -2194,6 +2558,10 @@ def _refresh_status(pipeline: dict[str, Any]) -> None:
         pipeline["status"] = "blocked"
     elif "needs_input" in statuses and not statuses & {"queued", "running"}:
         pipeline["status"] = "waiting_input"
+    elif _pause_is_requested(pipeline):
+        pipeline["status"] = (
+            "pausing" if any(_step_is_active(step) for step in steps) else "paused"
+        )
     else:
         pipeline["status"] = "running"
 
@@ -2235,6 +2603,8 @@ def _save(pipeline: dict[str, Any], data_dir: Path) -> None:
 def _autostart(pipeline: dict[str, Any], data_dir: Path) -> None:
     from tb.worker import maybe_autostart
 
+    if _pause_is_requested(pipeline):
+        return
     tier = next(
         (_step_tier(step) for step in pipeline["steps"] if step.get("status") == "queued"),
         None,

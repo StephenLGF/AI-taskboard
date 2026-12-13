@@ -184,6 +184,12 @@ assert.deepEqual(
     left: 400, top: 80, right: 660, bottom: 210, margin: 16 }),
   { left: 276, top: 50, changed: true },
 );
+// An open detail drawer reserves the overlay width instead of hiding the node.
+assert.deepEqual(
+  graphRevealScroll({ scrollLeft: 100, scrollTop: 50, clientWidth: 400, clientHeight: 300,
+    left: 400, top: 80, right: 660, bottom: 210, margin: 16, rightInset: 200 }),
+  { left: 476, top: 50, changed: true },
+);
 assert.deepEqual(
   graphRevealScroll({ scrollLeft: 100, scrollTop: 50, clientWidth: 400, clientHeight: 300,
     left: 200, top: 20, right: 400, bottom: 100, margin: 16 }),
@@ -251,6 +257,7 @@ assert.equal(graphDragExceeded(1, 1, 2), false);
         )
 
 
+@unittest.skipUnless(NODE, "Node is required for graph wiring checks")
 class GraphWiringTests(unittest.TestCase):
     def test_keyboard_focus_has_a_roving_tab_stop_and_open_close_contract(self) -> None:
         graph = graph_source(source())
@@ -291,6 +298,7 @@ class GraphWiringTests(unittest.TestCase):
             "element.scrollTo({ left: target.left, top: target.top, behavior })",
             "if (!target.changed) return;",
             "revealNode(selected, \"smooth\")",
+            "rightInset: children ?",
             "revealNode(id, \"smooth\")",
             "function focusNode(id, behavior",
             "element.focus({ preventScroll: true })",

@@ -17,6 +17,8 @@ tb supplement add PLAN_ID CONTENT        # 随时注入一条计划级 note
 tb supplement list PLAN_ID [--json]      # 查看 note / question / answer 状态
 tb supplement answer PLAN_ID QUESTION_ID CONTENT  # 回答执行中的提问
 tb pipeline submit FILE                  # 直接提交步骤图，跳过规划
+tb pipeline pause ID [--note TEXT]       # 停止派发；运行中的尝试结算后暂停
+tb pipeline resume ID                    # 解除暂停并继续待执行步骤
 tb enqueue --tier high|mid|low --title TITLE --prompt PROMPT [--file FILE]
                          [--workspace DIR] [--timeout SECONDS]
                          [--executor dsh|claude_cli] [--manual] [--accept-command COMMAND]
@@ -346,9 +348,23 @@ tb pipeline show PLAN_ID                  # 计划视图显示 needs_input 与�
 PYTHONPATH=. python3 -m unittest discover -s tests -v
 ```
 
-### 增量修订
+### 暂停后补证据再修订
 
-`tb plan revise PIPELINE_ID` 先读取 `<TB_HOME>/supplements/<pipeline_id>/supplement.jsonl` 中自上次修订后新到的 `note` / `answer`，输出仍可改的剩余步骤与冻结步骤；带上候选 JSON 后先做校验和差异预览，只有 `--apply` 才替换待运行任务。
+处理大范围任务时先把范围收敛成有界批次：规划器必须只纳入符合目标的条目（例如目标说“PR 中的记录”时排除没有 PR 的记录），单步 `items` 最多 8 项；标题会自动带上 `（N 项）`，任务 prompt 会列出本步精确 item，不再接受“共 181 条”这类无界单步。
+
+需要补证据时，先暂停流水线，再通过补充信息通道修订剩余步骤：
+
+```bash
+tb pipeline pause PL_ID --note "补齐 PR 讨论与测试证据"
+tb supplement add PL_ID "只审确有 PR 的 36 条记录，并提供 PR diff 路径"
+tb plan revise PL_ID --prompt          # 打印增量重规划 prompt
+tb plan revise PL_ID --candidate revise.json --apply
+tb pipeline resume PL_ID
+```
+
+暂停会撤销尚未认领的任务；正在运行的 attempt 会自然结算，期间状态为 `pausing`，全部结算后为 `paused`。暂停状态下的修订只替换等待中的步骤，不会自动放行下游。
+
+`tb plan show TASK_ID` 在规划已生成流水线时会直接打印完整步骤图；`--json` 同时返回 `pipeline` 字段。`tb plan revise PIPELINE_ID` 先读取 `<TB_HOME>/supplements/<pipeline_id>/supplement.jsonl` 中自上次修订后新到的 `note` / `answer`，输出仍可改的剩余步骤与冻结步骤；带上候选 JSON 后先做校验和差异预览，只有 `--apply` 才替换待运行任务。
 
 ```bash
 tb plan revise PLAN_ID                         # 只输出修订上下文

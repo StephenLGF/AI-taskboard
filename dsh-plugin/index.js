@@ -18,7 +18,7 @@ const DEFAULT_TIMEOUT_MS = 20_000;
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const TOO_LARGE = Symbol("too-large");
 const PROJECT_TB_COMMAND = fileURLToPath(new URL("../bin/tb", import.meta.url));
-const GET_ACTIONS = new Set(["overview", "models", "task", "pipeline"]);
+const GET_ACTIONS = new Set(["overview", "models", "task", "pipeline", "file"]);
 const POST_ACTIONS = new Set([
   "save_setup",
   "config_save",
@@ -27,6 +27,7 @@ const POST_ACTIONS = new Set([
   "worker_start",
   "worker_stop",
   "pipeline_submit",
+  "pipeline_pause",
   "pipeline_resume",
   "pipeline_delete",
   "pipeline_retry",
@@ -311,6 +312,7 @@ async function handle(req, res, ctx) {
     }
     payload = { action };
     if (query.has("id")) payload.id = query.get("id");
+    if (query.has("path")) payload.path = query.get("path");
     if (query.has("refresh")) payload.refresh = query.get("refresh") === "1" || query.get("refresh") === "true";
   } else {
     const contentType = String((req.headers && req.headers["content-type"]) || "").toLowerCase();

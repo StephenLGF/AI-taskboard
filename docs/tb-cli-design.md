@@ -293,7 +293,7 @@ $TB_DATA_DIR/（默认 ~/.tb/）
 | --- | --- | --- |
 | `tb plan submit GOAL... [--workspace DIR]` | `GOAL` 必填；`--workspace` 可选 | 创建 `tier=high` 的规划任务；规划验收通过后生成 Pipeline。 |
 | `tb plan list [--json]` | `--json` 可选 | 列出最近规划目标及状态。 |
-| `tb plan show TASK_ID [--json]` | `TASK_ID` 必填 | 显示单个规划任务。 |
+| `tb plan show TASK_ID [--json]` | `TASK_ID` 必填 | 显示单个规划任务；已生成 Pipeline 时同时打印完整步骤图，`--json` 返回 `pipeline`。 |
 
 #### pipeline
 
@@ -302,7 +302,8 @@ $TB_DATA_DIR/（默认 ~/.tb/）
 | `tb pipeline submit FILE` | `FILE` 必填 | 直接提交步骤图，跳过规划；步骤字段 `queue` 作为 `tier` 别名读入。 |
 | `tb pipeline list` | 无 | 列出 Pipeline。 |
 | `tb pipeline show ID [--json]` | `ID` 必填 | 显示 Pipeline 与步骤状态。 |
-| `tb pipeline resume ID` | `ID` 必填 | 继续等待中的步骤。 |
+| `tb pipeline pause ID [--note TEXT]` | `ID` 必填 | 标记 `pause` 并撤销尚未认领的任务；运行中的 attempt 结算后进入 `paused`，暂停期间可补充证据并 `tb plan revise`。 |
+| `tb pipeline resume ID` | `ID` 必填 | 解除暂停、重新入队等待步骤，并继续等待中的任务。 |
 
 #### task
 
@@ -607,7 +608,9 @@ tiers:
 - `_autostart` 只调用一次 `maybe_autostart()`，不再收集 queued 步骤的档位集合。
 - `pipeline_retry` 的 `tier` 同时更新失败步骤的 `step.tier` 与重排任务的 `task.tier`。
 - `mark_step_requeued` 写回 `tier`，不写 `queue`。
-- `pipeline resume` 只继续等待中的步骤，不重复已成功步骤。
+- `pipeline pause` 撤销 `queued` 步骤中尚未认领的 pending 任务并回到 `waiting`；`running` 尝试不改写，状态先为 `pausing`，结算后为 `paused`。暂停期间 `_enqueue_ready` 与 `_autostart` 都不放行新工作。
+- `pipeline resume` 清除 `pause` 并记录 `pause_history`，只继续等待中的步骤，不重复已成功步骤。
+- 暂停状态允许 `plan revise --apply` 只替换等待中的步骤；修订完成后仍保持暂停，直到显式 resume。
 
 ### 9.5 产物传递
 
@@ -825,7 +828,8 @@ tiers:
 | `worker_start` | breaking | `{action}` | 单个 `worker` 对象。 |
 | `worker_stop` | breaking | `{action}` | 单个 `worker` 对象。 |
 | `pipeline_submit` | keep | `{action, document}`；document 的 steps 用 `tier`；v1 的 `queue` 字段返回 `LEGACY_FIELD` | `pipeline`。 |
-| `pipeline_resume` | keep | `{action, id}` | `pipeline`。 |
+| `pipeline_pause` | new | `{action, id, note?}` | `pipeline`；停止派发并撤销未认领任务。 |
+| `pipeline_resume` | keep | `{action, id}` | `pipeline`；解除暂停并重新派发等待步骤。 |
 | `task_retry` | breaking | `{action, id, tier?}` | `task`；`tier` 省略则沿用原档。 |
 | `pipeline_retry` | breaking | `{action, id, tier?}` | `pipeline`；更新步骤 `tier`。 |
 | `plan_submit` | keep | `{action, goal, workspace, attachments?}` | `plan` 对象；规划任务 `tier=high`。 |

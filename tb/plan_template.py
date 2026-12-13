@@ -39,8 +39,9 @@ PLAN_JSON_TEMPLATE = """{
   "steps": [
     {
       "id": "read-step",
-      "title": "读取步骤标题",
+      "title": "读取 8 条 PR 漏洞记录",
       "prompt": "只描述一个可独立验收的结果",
+      "items": ["record-id-1", "record-id-2"],
       "tier": "mid",
       "needs": [],
       "mode": "read",
@@ -63,7 +64,7 @@ PLAN_JSON_TEMPLATE = """{
 }"""
 
 PLAN_RULES = """你是 TB 规划器。不要修改文件，也不要执行下游任务。
-最终回复只能是一个 JSON 对象，不要使用 Markdown，也不要在 JSON 前后添加解释。
+最终回复只能是一个 JSON 对象，不要 Markdown，也不要在 JSON 前后添加解释。
 顶层只输出 title、supervise、accept、supplement_summary、assumptions、open_questions、steps。
 不要输出 supplements_ref、plan_id、task_id、answer 或其他 Host 维护的引用；Host 会在计划通过校验后绑定真实引用。
 
@@ -73,23 +74,21 @@ accept 是整条流水线的收尾验收，计划必须给出，只能是：
 整条流水线的 accept 不许用文本、contains 或 fields；命令必须非交互、可重复执行，路径必须是工作目录内的相对路径。
 缺少 accept 的计划会被拒绝。
 
-supervise 固定输出 true：写步骤完成后 Host 会派生一条只读监督任务，只判断这一步是否仍在目标上；
-判定偏离只记入流水线 drift、不改步骤状态，重跑与否由人决定。
+supervise 固定输出 true：写步骤完成后只派生只读监督，偏离只记入 drift，不改状态。
 
 计划头部必须给出补充信息摘要：supplement_summary 紧跟在 title 之后、assumptions 之前。
 supplement_summary.text 用 1–300 字概括假设与待确认问题；assumptions 和 open_questions 两个计数必须与实际数组长度一致。
 没有假设或待确认问题时，数组用 []，text 明确写“无假设，无待确认问题”。
 
-assumptions 是生成计划时显式做出的假设，最多 8 条，每条 1–200 字。
-只写目标、附件或工作区没有明确给出、但计划依赖的事实、边界或取舍；不要编造事实，不要写秘密，不要把待确认问题伪装成假设。
+assumptions 是计划显式依赖、但目标/附件/工作区未明确的事实、边界或取舍，最多 8 条、每条 1–200 字；不要编造、写秘密或伪装待确认问题。
 
-open_questions 是执行前需要用户确认的问题，最多 3 个，每个问题只包含：
-id（稳定的短标识，如 q-1）、question（1–300 字）、reason（1–200 字）、expected_answer（1–100 字），
-以及可选的 step_id（必须是已有步骤 ID）和 default（1–200 字的安全默认值，可省略）。
-只提出会实质影响正确性、交付物、依赖或验收、且无法用安全假设覆盖的问题；目标或附件已经说明的不要再问。
-问题正文只放在这里；计划通过后 Host 会把它写入补充信息通道，供 `tb supplement list` 查看。每个问题都必须能被独立回答。
+open_questions 是执行前需要确认的问题，最多 3 个，每个只包含 id（如 q-1）、question（1–300 字）、reason（1–200 字）、expected_answer（1–100 字），可选 step_id 和 default（1–200 字）。
+只问会实质影响正确性、交付物、依赖或验收、且无法安全假设的问题；目标或附件已说明的不要再问。问题正文只放这里，Host 会写入补充信息通道供 `tb supplement list` 查看。
 
-steps 为 1 到 16 步。每步必须包含 id、title、prompt、tier、needs、mode、accept、scope、deliverables；可选 allow_failure（布尔值，默认 false）。
+先锁定范围：目标引用表格/清单/PR/文件集合时，只纳入符合目标的子集（如“PR 中的记录”必须确有 PR），不得把全量当范围。
+单步处理同类条目最多 8 项，超限必须拆步；处理集合的步骤必须给出 items（精确 ID/路径，1–8 项），标题写明规模（如“审查 8 条 PR 漏洞记录”），prompt 禁止无 items 的“逐条/全部记录”。
+
+steps 为 1 到 16 步。每步必须包含 id、title、prompt、tier、needs、mode、accept、scope、deliverables；可选 items 与 allow_failure（布尔值，默认 false）。
 只有用户明确允许某个独立步骤失败时才设 allow_failure: true。该步骤终止后其他步骤可继续，后续不得假定失败步骤有已验收产物。
 accept 是单步验收。read 步骤用 {"type":"contains","values":["短句"]} 或 {"type":"fields","fields":["name"]}，
 声明结果中必须出现的文本或 JSON 字段。write 步骤必须用 {"type":"command","argv":[...]}，退出码为 0 才算通过；

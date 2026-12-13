@@ -99,7 +99,7 @@ class PlannerOutputTests(unittest.TestCase):
         self.assertEqual(prepared["plan_questions"][0]["question"], "README 是否仍保留源码安装方式？")
         self.assertEqual(
             set(proposal["steps"][0]),
-            {"id", "title", "prompt", "tier", "mode", "needs", "accept", "scope",
+            {"id", "title", "prompt", "items", "tier", "mode", "needs", "accept", "scope",
              "open_questions", "supplements_ref", "deliverables"},
         )
         self.assertEqual(proposal["steps"][0]["scope"], [])

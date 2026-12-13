@@ -34,6 +34,7 @@ from tb.pipeline import (
     is_allowed_step_failure,
     list_pipelines,
     load_pipeline,
+    pause_pipeline,
     reconcile_state,
     record_goal_check,
     resume_pipeline,
@@ -77,6 +78,7 @@ STEP_DETAIL_FIELDS = (
     "title",
     "status",
     "tier",
+    "items",
     "deliverables",
     "files",
     "changes",
@@ -117,6 +119,8 @@ SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 MAX_OUTPUT_STEPS = 20
 MAX_OUTPUT_FILES = 20
 MAX_GOAL_CHECK_NOTE = 200
+MAX_FILE_PATH = 1000
+MAX_FILE_PREVIEW_BYTES = 256 * 1024
 
 
 class ApiError(ValueError):
@@ -898,6 +902,101 @@ def _task_detail(task_id: str, data_dir: Path) -> dict[str, Any]:
     return detail
 
 
+def _host_artifact_path(task: dict[str, Any], raw_path: str, data_dir: Path) -> Path:
+    """Resolve only the current step's Host-persisted ``.txt`` artifact."""
+    if not Path(raw_path).is_absolute() or raw_path.startswith("~"):
+        raise ApiError("BAD_REQUEST", "Host 产物必须使用绝对路径")
+    base = (data_dir / "artifacts").expanduser().resolve()
+    candidate = Path(raw_path).expanduser().resolve()
+    try:
+        relative = candidate.relative_to(base)
+    except ValueError as exc:
+        raise ApiError("BAD_REQUEST", "Host 产物不能指向 artifacts 之外") from exc
+    expected_pipeline = str(task.get("pipeline_id") or "")
+    expected_step = str(task.get("step_id") or "")
+    if (
+        len(relative.parts) != 2
+        or relative.suffix != ".txt"
+        or relative.parts[0] != expected_pipeline
+        or relative.stem != expected_step
+    ):
+        raise ApiError("BAD_REQUEST", "Host 产物不属于当前步骤")
+    return candidate
+
+
+def _task_file(request: dict[str, Any], data_dir: Path) -> dict[str, Any]:
+    """Read one workspace file named by the task detail panel, read-only.
+
+    Paths are relative to the task workspace and must stay inside it after
+    resolution, so a crafted request cannot walk out with ``..`` or an absolute
+    path. Content is capped and binary data is reported without a body.
+    """
+    task_id = _required_id(request)
+    task = find_task(task_id, data_dir)
+    if task is None:
+        raise FileNotFoundError(f"task not found: {task_id}")
+    raw_path = request.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ApiError("BAD_REQUEST", "path 不能为空")
+    rel_path = raw_path.strip()
+    if len(rel_path) > MAX_FILE_PATH:
+        raise ApiError("BAD_REQUEST", f"path 不能超过 {MAX_FILE_PATH} 字符")
+    if "\x00" in rel_path:
+        raise ApiError("BAD_REQUEST", "path 不能包含空字符")
+    host_artifact = request.get("host_artifact", False)
+    if not isinstance(host_artifact, bool):
+        raise ApiError("BAD_REQUEST", "host_artifact 必须是布尔值")
+    if host_artifact:
+        candidate = _host_artifact_path(task, rel_path, data_dir)
+        rel_path = str(candidate)
+    else:
+        if Path(rel_path).is_absolute() or rel_path.startswith("~"):
+            raise ApiError("BAD_REQUEST", "path 必须是工作目录内的相对路径")
+        if ".." in Path(rel_path).parts:
+            raise ApiError("BAD_REQUEST", "path 不能指向工作目录之外")
+        workspace = task.get("workspace")
+        if not isinstance(workspace, str) or not workspace.strip():
+            raise ApiError("BAD_REQUEST", "任务没有工作目录")
+        base = Path(workspace).expanduser().resolve()
+        if not base.is_dir():
+            raise ApiError("NOT_FOUND", "工作目录不存在")
+        candidate = (base / rel_path).resolve()
+        try:
+            candidate.relative_to(base)
+        except ValueError as exc:
+            raise ApiError("BAD_REQUEST", "path 不能指向工作目录之外") from exc
+    if not candidate.is_file():
+        raise ApiError("NOT_FOUND", f"文件不存在: {rel_path}")
+    try:
+        size = candidate.stat().st_size
+        with candidate.open("rb") as handle:
+            data = handle.read(MAX_FILE_PREVIEW_BYTES + 1)
+    except OSError as exc:
+        raise ApiError("IO_ERROR", f"无法读取文件: {rel_path}") from exc
+    truncated = len(data) > MAX_FILE_PREVIEW_BYTES
+    if truncated:
+        data = data[:MAX_FILE_PREVIEW_BYTES]
+    binary = b"\x00" in data[:1024]
+    content = ""
+    if not binary:
+        try:
+            content = data.decode("utf-8")
+        except UnicodeDecodeError:
+            if truncated:
+                # A byte cap may split a UTF-8 code point. Keep the preview
+                # readable rather than mislabeling ordinary text as binary.
+                content = data.decode("utf-8", errors="replace")
+            else:
+                binary = True
+    return {
+        "path": rel_path,
+        "size": size,
+        "truncated": truncated,
+        "binary": binary,
+        "content": content,
+    }
+
+
 def _pipeline_check(request: dict[str, Any], data_dir: Path) -> dict[str, Any]:
     """Read drift for a Pipeline and optionally acknowledge the goal check."""
     pipeline_id = _required_id(request)
@@ -987,6 +1086,13 @@ def dispatch(request: dict[str, Any], data_dir: Path | None = None) -> Any:
         if not isinstance(document, dict):
             raise ApiError("BAD_REQUEST", "document 必须是 Pipeline JSON 对象")
         return _public_pipeline(submit_pipeline(document, resolved_dir))
+    if action == "pipeline_pause":
+        note = request.get("note") or ""
+        if not isinstance(note, str):
+            raise ApiError("BAD_REQUEST", "note 必须是文本")
+        return _public_pipeline(
+            pause_pipeline(_required_id(request), resolved_dir, note=note)
+        )
     if action == "pipeline_resume":
         return _public_pipeline(resume_pipeline(_required_id(request), resolved_dir))
     if action == "pipeline_check":
@@ -996,11 +1102,18 @@ def dispatch(request: dict[str, Any], data_dir: Path | None = None) -> Any:
     if action == "task_retry":
         return _public(requeue_task(_required_id(request), resolved_dir, tier=_optional_tier(request)))
     if action == "pipeline_retry":
-        return _public_pipeline(retry_pipeline(_required_id(request), resolved_dir, tier=_optional_tier(request)))
+        return _public_pipeline(retry_pipeline(
+            _required_id(request),
+            resolved_dir,
+            tier=_optional_tier(request),
+            timeout_seconds=request.get("timeout_seconds"),
+        ))
     if action == "step_review":
         return _step_review(request, resolved_dir)
     if action == "task":
         return _task_detail(_required_id(request), resolved_dir)
+    if action == "file":
+        return _task_file(request, resolved_dir)
     if action == "pipeline":
         return _public_pipeline(load_pipeline(_required_id(request), resolved_dir))
     raise ApiError("UNKNOWN_ACTION", f"未知 action: {action}")

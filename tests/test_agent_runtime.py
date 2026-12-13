@@ -201,6 +201,19 @@ class AgentRuntimeTests(unittest.TestCase):
         self.assertEqual(stored['execution']['executor'], 'claude_cli')
         self.assertEqual(stored['execution']['session_id'], 'claude-test')
 
+    def test_stored_legacy_agy_task_resumes_with_dsh(self) -> None:
+        from tb.worker import resolve_task_config
+
+        task = enqueue_task(
+            'mid', 'Stored before executor removal', 'Resume without crashing.',
+            self.data_dir, meta={'workspace': str(self.workspace), 'executor': 'agy_cli'},
+        )
+        claimed = claim_next(None, 'test-worker', self.data_dir)
+        assert claimed is not None
+        self.assertEqual(claimed['id'], task['id'])
+        resolved = resolve_task_config(claimed, {'workers': {'mid': self.config()}})
+        self.assertEqual(resolved['executor'], 'dsh')
+
     def test_late_finish_cannot_resurrect_canceled_task(self) -> None:
         task = enqueue_task('mid', 'cancel', 'prompt', self.data_dir)
         claimed = claim_next('mid', 'test-worker', self.data_dir)
@@ -230,6 +243,59 @@ class AgentRuntimeTests(unittest.TestCase):
         config['dsh_timeout_seconds'] = 0.1
         with self.assertRaisesRegex(TimeoutError, '超过'):
             execute_dsh(self.task('tb-timeout'), config, self.data_dir)
+        runtime = json.loads(runtime_path('tb-timeout', self.data_dir).read_text())
+        self.assertEqual(runtime['status'], 'finished')
+        self.assertIsNone(runtime['pid'])
+
+    def test_dsh_timeout_with_continuous_non_json_output(self) -> None:
+        os.environ['FAKE_DSH_MODE'] = 'noise'
+        config = self.config()
+        config['dsh_timeout_seconds'] = 0.1
+        with self.assertRaisesRegex(TimeoutError, '超过'):
+            execute_dsh(self.task('tb-noise-timeout'), config, self.data_dir)
+        runtime = json.loads(runtime_path('tb-noise-timeout', self.data_dir).read_text())
+        self.assertEqual(runtime['status'], 'finished')
+        self.assertIsNone(runtime['pid'])
+
+    def test_dsh_final_event_is_not_replaced_by_timeout(self) -> None:
+        os.environ['FAKE_DSH_MODE'] = 'final-hang'
+        config = self.config()
+        config['dsh_timeout_seconds'] = 0.1
+        result = execute_dsh(self.task('tb-final-before-timeout'), config, self.data_dir)
+        self.assertEqual(result.text, 'done')
+        runtime = json.loads(runtime_path('tb-final-before-timeout', self.data_dir).read_text())
+        self.assertEqual(runtime['status'], 'finished')
+        self.assertIsNone(runtime['pid'])
+
+    def test_accept_retry_shares_the_original_dsh_timeout_budget(self) -> None:
+        from tb.dsh import ExecutionResult
+        from tb.worker import _execute_with_accept_retry
+
+        task = self.task('tb-shared-timeout')
+        task.update(status='running', timeout_seconds=10)
+        clock = [0.0]
+        calls: list[float] = []
+
+        def fake_execute(attempt, _cfg, _data_dir):
+            calls.append(attempt['timeout_seconds'])
+            if len(calls) == 1:
+                clock[0] = 4.0
+                return ExecutionResult(text='first', executor='dsh')
+            return ExecutionResult(text='second', executor='dsh')
+
+        with (
+            mock.patch('tb.worker.time.monotonic', side_effect=lambda: clock[0]),
+            mock.patch('tb.worker.execute_task', side_effect=fake_execute),
+            mock.patch('tb.worker.find_task', return_value=task),
+            mock.patch('tb.worker._accept_retry_limit', return_value=1),
+            mock.patch('tb.worker._preview_acceptance_error', side_effect=['rejected', None]),
+        ):
+            result, error, retries = _execute_with_accept_retry(task, self.config(), self.data_dir)
+
+        self.assertEqual(calls, [10, 6])
+        self.assertEqual(result.text, 'second')
+        self.assertIsNone(error)
+        self.assertEqual(retries, 1)
 
     def test_dsh_execution_unlimited_timeout(self) -> None:
         config = self.config()

@@ -47,6 +47,7 @@
       "overview": "?action=overview → data={worker,tiers,config,workspaces,tasks,pipelines,plans,counts}；counts={task_status,by_tier} 覆盖全部队列状态（含 needs_input/input_blocked）；config.claude_cli 包含三档 Claude 配置，workspaces 提供近期及本机发现的候选仓库路径，tiers 提供 DSH 配置，worker 提供单 Worker 运行状态",
       "models": "?action=models → data={routes:[{provider,models:[{id,name}]}],errors:[{provider,message}]}；由 Host ctx.llm 获取",
       "task": "?action=task&id=TB_ID → data=完整任务",
+      "file": "?action=file&id=TB_ID&path=REL_PATH → data={path,size,truncated,binary,content}；只读读取任务工作目录内的相对路径，越界、绝对路径与符号链接逃逸返回 BAD_REQUEST，缺失返回 NOT_FOUND，最多返回 256 KB",
       "pipeline": "?action=pipeline&id=PL_ID → data=完整流水线（含 isolation 模式与 merge 收尾记录）"
     },
     "post": {
@@ -57,7 +58,8 @@
       "worker_start": "{action,queue} → data=worker",
       "worker_stop": "{action,queue} → data=worker",
       "pipeline_submit": "{action,document} → data=pipeline；document.workspace 必填（不再回退到 cwd 或临时目录）；document.isolation 可选 shared|worktree（缺省 shared）：worktree 要求 workspace 是 git 仓库，每个非 read 步骤在独立 worktree/分支执行，验收通过后先提交并记录 step.commit，失败或 rejected 保留 worktree 不提交；shared 模式下超出 scope 的改动记入 step.scope_outside，仅作提示；步骤可声明 deliverables（工作目录内相对路径数组），结算时逐个检查文件是否存在，缺失即 rejected 且下游不放行，通过后 step.files 记录已核对文件与字节数；步骤结算时记录 step.changes（added/modified/deleted，相对工作目录）；全部步骤 done 后，worktree 模式按拓扑顺序以 --no-ff 合并回主工作区、校验每个已完成写步骤的提交都已并入主 HEAD、清理 worktree，冲突、漏合并或残留即 blocked，收尾结果写入 pipeline.merge={merged,merged_at,leftover}；文档可带 accept，失败即 blocked",
-      "pipeline_resume": "{action,id} → data=pipeline",
+      "pipeline_pause": "{action,id,note?} → data=pipeline；停止派发新步骤并撤销尚未认领的任务，运行中的尝试结算后进入 paused；暂停期间可用 tb plan revise 增量修订，再 resume",
+      "pipeline_resume": "{action,id} → data=pipeline；解除暂停并重新派发等待步骤",
       "pipeline_delete": "{action,id} → data={id,deleted_tasks}；删除流水线、关联规划记录及全部步骤任务，运行中的任务会被取消",
       "pipeline_retry": "{action,id,queue?} → data=pipeline；跳过已成功步骤，失败步骤可换模型档位后重新执行",
       "pipeline_check": "{action,id,ack?,note?} → data={drift,goal_check,acked}；读取目标偏离报告；ack=true 时更新 pipeline.goal_check 中的最近一次人工核对（note 最多 200 字），不触发重跑、复核或放行",
@@ -123,7 +125,7 @@
     ],
     "pages": {
       "setup": "三档 Worker 配置、真实模型目录、默认模型、保存反馈",
-      "pipeline": "列表、步骤 DAG/状态、详情、JSON 提交、resume",
+      "pipeline": "列表、步骤 DAG/状态、详情、JSON 提交、pause/resume、标题与规模展示",
       "queue": "状态统计、任务过滤与详情、manual 入队、取消、Worker 启停、自动刷新"
     },
     "states": [

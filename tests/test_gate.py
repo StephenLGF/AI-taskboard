@@ -89,16 +89,32 @@ class GateTests(unittest.TestCase):
         self.assertEqual(saved["gate"]["status"], "passed")
         self.assertIn("nested/report.txt", saved["gate"]["output"])
 
-    def test_retry_clears_the_gate(self) -> None:
-        saved = self.settle(self.command("raise SystemExit(9)"))
+    def test_retry_shared_pipeline_reruns_the_gate(self) -> None:
+        saved = self.settle(
+            self.command(
+                "from pathlib import Path; "
+                "path = Path('gate-count.txt'); "
+                "count = int(path.read_text(encoding='utf-8')) if path.exists() else 0; "
+                "count += 1; "
+                "path.write_text(str(count), encoding='utf-8'); "
+                "print(f'gate attempt {count}'); "
+                "raise SystemExit(9 if count == 1 else 0)"
+            )
+        )
         self.assertEqual(saved["gate"]["status"], "failed")
         self.assertEqual(saved["status"], "blocked")
+        task_id = saved["steps"][0]["task_id"]
 
         with mock.patch("tb.pipeline._autostart", lambda *_args: None):
             rerun = retry_pipeline(saved["id"], self.data_dir)
 
-        self.assertIsNone(rerun["gate"])
+        self.assertEqual(rerun["gate"]["status"], "passed")
+        self.assertIn("gate attempt 2", rerun["gate"]["output"])
+        self.assertEqual(rerun["status"], "done")
         self.assertIsNone(rerun["error"])
+        self.assertEqual(rerun["steps"][0]["task_id"], task_id)
+        self.assertEqual(rerun["steps"][0]["status"], "done")
+        self.assertEqual((self.workspace / "gate-count.txt").read_text(encoding="utf-8"), "2")
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 from tb.paths import ensure_layout
+from tb.plugin_api import MAX_FILE_PREVIEW_BYTES
 from tb.store import claim_next, enqueue_task
 
 
@@ -18,6 +19,7 @@ STEP_FIELDS = {
     "title",
     "status",
     "tier",
+    "items",
     "deliverables",
     "files",
     "changes",
@@ -214,6 +216,162 @@ class TaskDetailApiTests(unittest.TestCase):
         self.assertEqual(detail["execution"], EMPTY_EXECUTION)
         self.assertIsNone(detail["step"])
         self.assertEqual(detail["status"], "pending")
+
+    # --- Read-only workspace file preview ---------------------------------
+
+    def workspace_task(self) -> dict:
+        return enqueue_task(
+            "low",
+            "Preview a deliverable",
+            "Read a coverage file",
+            self.data_dir,
+            meta={"workspace": str(self.workspace)},
+        )
+
+    def host_artifact_task(self) -> dict:
+        return enqueue_task(
+            "high",
+            "Preview a Host artifact",
+            "Read the persisted judgment",
+            self.data_dir,
+            meta={
+                "workspace": str(self.workspace),
+                "pipeline_id": "pl-artifact",
+                "step_id": "assess",
+            },
+        )
+
+    def file_action(
+        self, task_id: str, path: str, *, host_artifact: bool = False,
+    ) -> tuple[dict, dict | None, str]:
+        request = {"action": "file", "id": task_id, "path": path}
+        if host_artifact:
+            request["host_artifact"] = True
+        response, raw = self.api_raw(request)
+        self.assertIsInstance(response.get("ok"), bool)
+        return response, response.get("data"), raw
+
+    def test_file_action_reads_workspace_text_and_reports_size(self) -> None:
+        task = self.workspace_task()
+        payload = {"rows": [{"code": "H-133", "verdict": "部分覆盖"}]}
+        text = json.dumps(payload, ensure_ascii=False, indent=2)
+        (self.workspace / "coverage.json").write_text(text, encoding="utf-8")
+
+        response, data, raw = self.file_action(task["id"], "coverage.json")  # type: ignore[arg-type]
+
+        self.assertTrue(response["ok"], response)
+        self.assertEqual(data["path"], "coverage.json")
+        self.assertEqual(data["content"], text)
+        self.assertEqual(data["size"], len(text.encode("utf-8")))
+        self.assertFalse(data["truncated"])
+        self.assertFalse(data["binary"])
+        self.assertNotIn("attempt_id", raw)
+
+    def test_file_action_rejects_paths_outside_the_workspace(self) -> None:
+        task = self.workspace_task()
+        outside = self.root / "outside.txt"
+        outside.write_text("secret", encoding="utf-8")
+        (self.workspace / "link.txt").symlink_to(outside)
+
+        for path in ("../outside.txt", str(outside), "/etc/hosts", "link.txt"):
+            with self.subTest(path=path):
+                response, data, _ = self.file_action(task["id"], path)  # type: ignore[arg-type]
+                self.assertFalse(response["ok"], response)
+                self.assertEqual(response["error"]["code"], "BAD_REQUEST")
+                self.assertIsNone(data)
+
+    def test_file_action_reads_only_the_current_steps_host_artifact(self) -> None:
+        task = self.host_artifact_task()
+        artifact = self.data_dir / "artifacts" / "pl-artifact" / "assess.txt"
+        artifact.parent.mkdir(parents=True)
+        artifact.write_text("H-207：成立、可修复\n", encoding="utf-8")
+
+        response, data, _ = self.file_action(task["id"], str(artifact), host_artifact=True)
+
+        self.assertTrue(response["ok"], response)
+        self.assertEqual(data["path"], str(artifact))
+        self.assertEqual(data["content"], "H-207：成立、可修复\n")
+        self.assertFalse(data["binary"])
+
+    def test_file_action_rejects_host_artifact_scope_escapes(self) -> None:
+        task = self.host_artifact_task()
+        artifact = self.data_dir / "artifacts" / "pl-artifact" / "assess.txt"
+        artifact.parent.mkdir(parents=True)
+        artifact.write_text("allowed", encoding="utf-8")
+        other = self.data_dir / "artifacts" / "pl-other" / "assess.txt"
+        other.parent.mkdir(parents=True)
+        other.write_text("other pipeline", encoding="utf-8")
+        outside = self.root / "outside.txt"
+        outside.write_text("secret", encoding="utf-8")
+        link = artifact.with_name("link.txt")
+        link.symlink_to(outside)
+
+        paths = [
+            str(other),
+            str(artifact.with_name("other-step.txt")),
+            str(artifact.with_suffix(".md")),
+            str(outside),
+            str(link),
+            "artifacts/pl-artifact/assess.txt",
+        ]
+        for path in paths:
+            with self.subTest(path=path):
+                response, data, _ = self.file_action(task["id"], path, host_artifact=True)
+                self.assertFalse(response["ok"], response)
+                self.assertEqual(response["error"]["code"], "BAD_REQUEST")
+                self.assertIsNone(data)
+
+        artifact.unlink()
+        artifact.symlink_to(outside)
+        response, data, _ = self.file_action(task["id"], str(artifact), host_artifact=True)
+        self.assertFalse(response["ok"], response)
+        self.assertEqual(response["error"]["code"], "BAD_REQUEST")
+        self.assertIsNone(data)
+
+    def test_file_action_reports_missing_files_and_unknown_tasks(self) -> None:
+        task = self.workspace_task()
+
+        response, _, _ = self.file_action(task["id"], "missing.json")  # type: ignore[arg-type]
+        self.assertFalse(response["ok"], response)
+        self.assertEqual(response["error"]["code"], "NOT_FOUND")
+
+        response, _, _ = self.file_action("no-such-task", "coverage.json")
+        self.assertFalse(response["ok"], response)
+        self.assertEqual(response["error"]["code"], "NOT_FOUND")
+
+        response, _, _ = self.file_action(task["id"], "  ")  # type: ignore[arg-type]
+        self.assertFalse(response["ok"], response)
+        self.assertEqual(response["error"]["code"], "BAD_REQUEST")
+
+    def test_file_action_marks_binary_and_truncates_large_files(self) -> None:
+        task = self.workspace_task()
+        (self.workspace / "blob.bin").write_bytes(b"\x00binary")
+        large = "a" * (MAX_FILE_PREVIEW_BYTES + 1024)
+        (self.workspace / "large.txt").write_text(large, encoding="utf-8")
+
+        _, blob, _ = self.file_action(task["id"], "blob.bin")  # type: ignore[arg-type]
+        self.assertTrue(blob["binary"])
+        self.assertEqual(blob["content"], "")
+
+        _, big, _ = self.file_action(task["id"], "large.txt")  # type: ignore[arg-type]
+        self.assertTrue(big["truncated"])
+        self.assertEqual(len(big["content"]), MAX_FILE_PREVIEW_BYTES)
+        self.assertEqual(big["size"], MAX_FILE_PREVIEW_BYTES + 1024)
+
+    def test_file_action_keeps_utf8_readable_when_the_cap_splits_a_character(self) -> None:
+        task = self.workspace_task()
+        text = "a" * (MAX_FILE_PREVIEW_BYTES - 2) + "界" + "b" * 1024
+        (self.workspace / "unicode.txt").write_text(text, encoding="utf-8")
+
+        response, data, raw = self.file_action(task["id"], "unicode.txt")  # type: ignore[arg-type]
+
+        self.assertTrue(response["ok"], response)
+        self.assertTrue(data["truncated"])
+        self.assertFalse(data["binary"])
+        self.assertEqual(data["content"][:MAX_FILE_PREVIEW_BYTES - 2], "a" * (MAX_FILE_PREVIEW_BYTES - 2))
+        self.assertTrue(data["content"].endswith("\ufffd"))
+        self.assertEqual(data["size"], len(text.encode("utf-8")))
+        self.assertIn("\ufffd", raw)
 
 
 if __name__ == "__main__":
