@@ -563,6 +563,8 @@ def _check_protected(pipeline: dict[str, Any], compiled: list[dict[str, Any]], f
 def _check_candidate_shape(candidate: dict[str, Any]) -> None:
     if not isinstance(candidate, dict):
         raise ValueError("修订候选必须是 JSON 对象")
+    if "delivery" in candidate:
+        raise ValueError("delivery 只能由可信的直接提交方声明，生成修订不能修改交付阶段")
     if not isinstance(candidate.get("steps"), list):
         raise ValueError("修订候选必须包含 steps 数组")
 

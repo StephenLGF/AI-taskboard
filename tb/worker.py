@@ -505,6 +505,16 @@ def _fallback_worker(tier: str, current: dict[str, Any], data_dir: Path) -> dict
 _UNCHECKED = object()
 
 
+def _acceptance_verdict(error: Any) -> dict[str, Any]:
+    """Store only an acceptance verdict and a bounded, redacted reason."""
+    if error is None:
+        return {"status": "passed", "error": None}
+    from tb.guardrails import redact_text
+
+    reason = redact_text(str(error)).strip()
+    return {"status": "rejected", "error": reason[-500:]}
+
+
 def _accept_retry_limit(task: dict[str, Any], data_dir: Path) -> int:
     raw = task.get("accept_retry_limit")
     if raw is None:
@@ -612,6 +622,12 @@ def _execute_with_accept_retry(
 
     retries = 0
     error = _preview_acceptance_error(task, result.text, data_dir)
+    accept_configured = bool(
+        task.get("accept") or task.get("pipeline_id") or isinstance(task.get("plan"), dict)
+    )
+    history: dict[str, Any] | None = None
+    if accept_configured:
+        history = {"first": _acceptance_verdict(error), "final": _acceptance_verdict(error)}
     while error is not None and retries < limit:
         current = find_task(str(task["id"]), data_dir)
         if (
@@ -636,17 +652,32 @@ def _execute_with_accept_retry(
         result = execute_within_budget(task)
         readonly_error = _readonly_violation(readonly_before, task.get("workspace"))
         if readonly_error is not None:
+            if history is not None:
+                history["final"] = None
+                result.acceptance_history = history
             return result, readonly_error, retries
         if _workspace_request(task, result) is not None:
+            if history is not None:
+                history["final"] = None
+                result.acceptance_history = history
             return result, _UNCHECKED, retries
         if result.input_request is not None:
+            if history is not None:
+                history["final"] = None
+                result.acceptance_history = history
             return result, _UNCHECKED, retries
         if task.get("input_enabled"):
             from tb.step_input import from_final
 
             if from_final(result.text) is not None:
+                if history is not None:
+                    history["final"] = None
+                    result.acceptance_history = history
                 return result, _UNCHECKED, retries
         error = _preview_acceptance_error(task, result.text, data_dir)
+    if history is not None:
+        history["final"] = _acceptance_verdict(error)
+        result.acceptance_history = history
     return result, error, retries
 
 

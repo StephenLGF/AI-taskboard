@@ -42,10 +42,43 @@ DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 DEFAULT_EXPLORE_TOOL_CALLS = 40
 DEFAULT_EXPLORE_TIMEOUT = 600
 
+_TEXT_OR_LIST = {
+    "anyOf": [
+        {"type": "string"},
+        {"type": "array", "items": {"type": "string"}},
+    ]
+}
+PARENT_CONTEXT_SCHEMA = {
+    "description": (
+        "A short legacy string or a structured parent brief. Structured fields are goal, boundaries, "
+        "decisions, open_questions, and artifacts (relative accepted-artifact references). The injected "
+        "brief is redacted and bounded to 400 characters."
+    ),
+    "anyOf": [
+        {"type": "string"},
+        {
+            "type": "object",
+            "properties": {
+                "goal": {"type": "string"},
+                "boundaries": _TEXT_OR_LIST,
+                "scope": _TEXT_OR_LIST,
+                "decisions": _TEXT_OR_LIST,
+                "open_questions": _TEXT_OR_LIST,
+                "open": _TEXT_OR_LIST,
+                "artifacts": _TEXT_OR_LIST,
+                "accepted_artifacts": _TEXT_OR_LIST,
+                "artifact_refs": _TEXT_OR_LIST,
+            },
+            "additionalProperties": False,
+        },
+    ],
+}
+
 SERVER_INSTRUCTIONS = (
     "TB delegates heavy sub-tasks to cheaper models while keeping the parent context clean. "
-    "For tb_explore and tb_delegate, summarize relevant decisions, progress, and file references "
-    "in parent_context (up to 400 characters) while keeping the child prompt self-contained. "
+    "For tb_explore and tb_delegate, pass a short parent_context string or a structured brief with "
+    "goal, boundaries, decisions, open_questions, and relative accepted-artifact references. "
+    "Keep the child prompt self-contained; TB redacts and bounds the injected brief to 400 characters. "
     "Call tb_search_artifacts first to reuse recent task findings before delegating. "
     "Keep single-file reads and quick greps local; use tb_explore (read-only, low tier) for "
     "multi-file investigations, tb_delegate for test runs or scoped edits with accept_command, "
@@ -72,7 +105,7 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Self-contained investigation question (<= 4000 chars); ask for concise bullets + file:line.",
                 },
                 "workspace": {"type": "string", "description": "Existing repository/directory path."},
-                "parent_context": {"type": "string", "description": "Relevant parent decisions, progress, and file references in a short summary (up to 400 chars)."},
+                "parent_context": PARENT_CONTEXT_SCHEMA,
                 "tier": {"type": "string", "enum": list(TIERS), "default": "low"},
                 "max_tool_calls": {"type": "integer", "minimum": 0, "default": DEFAULT_EXPLORE_TOOL_CALLS},
                 "timeout": {"type": "number", "exclusiveMinimum": 0, "default": DEFAULT_EXPLORE_TIMEOUT},
@@ -105,7 +138,7 @@ TOOLS: list[dict[str, Any]] = [
                 "title": {"type": "string", "description": "Short task title."},
                 "prompt": {"type": "string", "description": "Self-contained task specification (<= 4000 chars)."},
                 "workspace": {"type": "string", "description": "Existing working directory path."},
-                "parent_context": {"type": "string", "description": "Relevant parent decisions, progress, and file references in a short summary (up to 400 chars)."},
+                "parent_context": PARENT_CONTEXT_SCHEMA,
                 "tier": {"type": "string", "enum": list(TIERS), "default": "mid"},
                 "accept_command": {
                     "type": "string",
@@ -371,8 +404,8 @@ def _enqueue_and_maybe_wait(
     meta.update(_parent_lineage(data_dir))
     parent_context = arguments.get("parent_context")
     if parent_context is not None:
-        if not isinstance(parent_context, str):
-            raise ValueError("parent_context 必须是字符串")
+        if not isinstance(parent_context, (str, dict)):
+            raise ValueError("parent_context 必须是字符串或结构化摘要对象")
         meta["parent_context"] = parent_context
 
     task = enqueue_task(tier, title, prompt, data_dir, meta=meta)

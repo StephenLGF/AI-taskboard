@@ -174,7 +174,10 @@ def _parse_enqueue(
     parser.add_argument("--executor", choices=TASK_EXECUTORS, help="agent executor (default: dsh)")
     parser.add_argument("--title", required=True)
     parser.add_argument("--prompt", default="")
-    parser.add_argument("--parent-context", help="short parent summary with relevant decisions, progress, and references")
+    parser.add_argument(
+        "--parent-context",
+        help="short parent summary, or a JSON object with goal/boundaries/decisions/open_questions/artifacts",
+    )
     parser.add_argument("--file", dest="prompt_file", help="read prompt from a file")
     parser.add_argument("--workspace", default=os.getcwd(), help="agent working directory (default: cwd)")
     parser.add_argument("--timeout", type=float, help="execution timeout in seconds")
@@ -469,7 +472,9 @@ def _build_task_meta(args: argparse.Namespace, data_dir: Path) -> dict[str, Any]
         meta["accept"] = {"type": "command", "argv": accept_argv}
     meta.update(_parent_lineage(data_dir))
     if args.parent_context:
-        meta["parent_context"] = args.parent_context
+        from tb.store import parse_cli_parent_context
+
+        meta["parent_context"] = parse_cli_parent_context(args.parent_context)
     return meta
 
 

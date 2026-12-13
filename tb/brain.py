@@ -202,6 +202,8 @@ def normalize_proposal(value: Any, workspace: Any, *, workspaces: Any = None) ->
     """
     if not isinstance(value, dict) or "title" not in value or "steps" not in value:
         raise ValueError("规划必须包含 title 和 steps；其余字段可选")
+    if "delivery" in value:
+        raise ValueError("delivery 只能由可信的直接提交方声明，规划模型不能开启交付阶段")
     allowed_workspaces = normalize_workspaces(workspace, workspaces)
     primary_workspace = allowed_workspaces[0]
     allowed_set = set(allowed_workspaces)
@@ -564,7 +566,8 @@ def settle_plan(task_id: str, data_dir: Path) -> None:
         else:
             document["supplements_ref"] = None
         pipeline = submit_pipeline(
-            document, data_dir, input_dir=plan.get("input_dir"), pipeline_id=pipeline_id
+            document, data_dir, input_dir=plan.get("input_dir"), pipeline_id=pipeline_id,
+            trusted=False,
         )
     except (OSError, ValueError) as exc:
         if created_channel:

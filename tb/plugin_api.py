@@ -28,6 +28,7 @@ from tb.config import (
 )
 from tb.drift import drift_report
 from tb.dsh import register_setup_provider
+from tb.context_metrics import build_context_metrics
 from tb.paths import DATA_DIR, STATUSES, TIERS
 from tb.pipeline import (
     delete_pipeline,
@@ -897,8 +898,19 @@ def _task_detail(task_id: str, data_dir: Path) -> dict[str, Any]:
                     }
                 break
     detail = _public(task)
+    step = _step_detail(task, data_dir)
+    if not isinstance(detail.get("context_metrics"), dict):
+        # Legacy records did not persist a metric block. Derive the same null-
+        # tolerant schema on read, using the step's verdict when one exists.
+        verdict = None
+        if isinstance(step, dict) and step.get("status") in {"done", "rejected"}:
+            verdict = str(step.get("status"))
+        detail["context_metrics"] = build_context_metrics(
+            task,
+            final_acceptance=verdict,
+        )
     detail["execution"] = _execution_detail(task, data_dir)
-    detail["step"] = _step_detail(task, data_dir)
+    detail["step"] = step
     return detail
 
 

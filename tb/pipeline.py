@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -43,6 +44,9 @@ MAX_GATE_FILES = 12
 MAX_STEP_SCOPE = 12
 MAX_GATE_TIMEOUT = 1800
 MAX_GOAL_CHECK_NOTE = 200
+MAX_DELIVERY_ARGV = 16
+MAX_DELIVERY_ARG_CHARS = 4096
+DELIVERY_PHASES = ("pre_merge", "merge", "post_merge", "publish")
 GATE_OUTPUT_CHARS = 2000
 ACCEPT_ERROR_CHARS = 1500
 FENCED_BLOCK = re.compile(r"```(?:json|JSON)?\s*\n(.*?)```", re.DOTALL)
@@ -225,9 +229,9 @@ def normalize_supplement_summary(
     }
 
 
-def validate_pipeline(doc: dict[str, Any]) -> None:
+def validate_pipeline(doc: dict[str, Any], *, trusted: bool = True) -> None:
     """Check the same pipeline rules as submit, without creating tasks or files."""
-    _compile(doc)
+    _compile(doc, trusted=trusted)
 
 
 def submit_pipeline(
@@ -236,8 +240,10 @@ def submit_pipeline(
     *,
     input_dir: str | None = None,
     pipeline_id: str | None = None,
+    trusted: bool = True,
 ) -> dict[str, Any]:
-    pipeline = _compile(doc, pipeline_id=pipeline_id)
+    """Compile a direct submission; generated plans must pass trusted=False."""
+    pipeline = _compile(doc, pipeline_id=pipeline_id, trusted=trusted)
     if input_dir:
         pipeline["input_dir"] = input_dir
     ensure_layout(data_dir)
@@ -812,6 +818,7 @@ def on_task_settled(task_id: str, data_dir: Path = DATA_DIR, *, autostart: bool 
                     if not isinstance(acceptance, dict) or acceptance.get("attempt_id") != task.get("attempt_id"):
                         acceptance = None
                     artifact = task.get("artifact") or task.get("result")
+                    final_acceptance = None
                     if task["status"] == "done":
                         if acceptance is None or step.get("merge_pending") or _legacy_scope_rejection(step):
                             error = check_accept(
@@ -830,6 +837,7 @@ def on_task_settled(task_id: str, data_dir: Path = DATA_DIR, *, autostart: bool 
                             )
                             if missing:
                                 error = "缺少交付物: " + ", ".join(missing)
+                        final_acceptance = "rejected" if error else "passed"
                         if error:
                             step["status"] = "rejected"
                             step["error"] = error
@@ -852,6 +860,7 @@ def on_task_settled(task_id: str, data_dir: Path = DATA_DIR, *, autostart: bool 
                     elif acceptance is not None and acceptance.get("status") == "rejected":
                         # A standalone rejection is a failed Task; a Pipeline keeps its
                         # established rejected-step semantics and never unblocks dependents.
+                        final_acceptance = "rejected"
                         step["status"] = "rejected"
                         step["error"] = acceptance.get("error") or task.get("error") or "验收未通过"
                         step["artifact"] = artifact
@@ -893,6 +902,18 @@ def on_task_settled(task_id: str, data_dir: Path = DATA_DIR, *, autostart: bool 
                         if error:
                             step["status"] = "rejected"
                             step["error"] = error
+                    if task.get("_path"):
+                        # Persist the acceptance verdict next to the task record
+                        # as soon as the pipeline makes it authoritative. The
+                        # metric block never contains context or result text.
+                        try:
+                            from tb.context_metrics import attach_context_metrics
+                            from tb.store import write_task_file
+
+                            attach_context_metrics(task, final_acceptance=final_acceptance)
+                            write_task_file(Path(task["_path"]), task)
+                        except (OSError, TypeError, ValueError):
+                            pass
                     _refresh_status(pipeline)
                     if not any(_is_blocking_failure(item) for item in pipeline["steps"]):
                         _enqueue_ready(pipeline, data_dir)
@@ -1061,6 +1082,11 @@ def _run_gate(pipeline: dict[str, Any], data_dir: Path) -> None:
     steps = pipeline.get("steps") or []
     if not steps or not all(_step_satisfies_dependency(step) for step in steps):
         return
+    delivery = pipeline.get("delivery")
+    if isinstance(delivery, dict):
+        _run_delivery_gate(pipeline, data_dir, delivery)
+        return
+    # Legacy pipelines keep their original merge -> accept -> single gate shape.
     error = _finalize_worktrees(pipeline, data_dir)
     if error:
         pipeline["gate"] = _gate_record("failed", error + "\n请人工处理后再重试。")
@@ -1077,16 +1103,26 @@ def _run_gate(pipeline: dict[str, Any], data_dir: Path) -> None:
         pipeline["error"] = "收尾验收失败: " + _last_output_line(gate["output"])
 
 
-def _execute_gate(accept: dict[str, Any], pipeline: dict[str, Any]) -> dict[str, Any]:
-    workspace = pipeline.get("workspace")
+def _execute_accept(
+    accept: dict[str, Any],
+    pipeline: dict[str, Any],
+    *,
+    workspace: str | Path | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Execute the existing gate contract and retain process metadata for delivery."""
+    cwd = workspace if workspace is not None else pipeline.get("workspace")
     if accept.get("type") == "command":
         argv = accept.get("argv")
         timeout = accept.get("timeout_seconds", 300)
+        env = _command_env()
+        if extra_env:
+            env.update(extra_env)
         try:
             proc = subprocess.run(
                 argv,
-                cwd=str(workspace) if workspace else None,
-                env=_command_env(),
+                cwd=str(cwd) if cwd else None,
+                env=env,
                 timeout=timeout,
                 capture_output=True,
                 text=True,
@@ -1097,9 +1133,15 @@ def _execute_gate(accept: dict[str, Any], pipeline: dict[str, Any]) -> dict[str,
             detail = f"验收命令超过 {timeout:g} 秒"
             if output and not output.endswith("\n"):
                 output += "\n"
-            return _gate_record("failed", output + detail)
+            return {
+                "status": "failed", "output": output + detail,
+                "exit_code": None, "error_kind": "timeout",
+            }
         except OSError as exc:
-            return _gate_record("failed", f"验收命令无法启动: {exc}")
+            return {
+                "status": "failed", "output": f"验收命令无法启动: {exc}",
+                "exit_code": None, "error_kind": "start",
+            }
         output = proc.stdout or ""
         if proc.stderr:
             if output and not output.endswith("\n"):
@@ -1107,15 +1149,340 @@ def _execute_gate(accept: dict[str, Any], pipeline: dict[str, Any]) -> dict[str,
             output += proc.stderr
         if proc.returncode != 0 and not output.strip():
             output = f"退出码 {proc.returncode}"
-        status = "passed" if proc.returncode == 0 else "failed"
-        return _gate_record(status, output)
+        return {
+            "status": "passed" if proc.returncode == 0 else "failed",
+            "output": output,
+            "exit_code": proc.returncode,
+            "error_kind": None if proc.returncode == 0 else "exit",
+        }
 
-    base = Path(str(workspace or "")).expanduser()
+    base = Path(str(cwd or "")).expanduser()
     paths = [str(path) for path in accept.get("paths") or []]
     missing = [path for path in paths if not (base / path).exists()]
     if missing:
-        return _gate_record("failed", "缺少文件: " + ", ".join(missing))
-    return _gate_record("passed", "验收文件齐全: " + ", ".join(paths))
+        return {
+            "status": "failed", "output": "缺少文件: " + ", ".join(missing),
+            "exit_code": None, "error_kind": "files",
+        }
+    return {
+        "status": "passed", "output": "验收文件齐全: " + ", ".join(paths),
+        "exit_code": None, "error_kind": None,
+    }
+
+
+def _execute_gate(accept: dict[str, Any], pipeline: dict[str, Any]) -> dict[str, Any]:
+    result = _execute_accept(accept, pipeline)
+    return _gate_record(result["status"], result["output"])
+
+
+def _delivery_summary(output: Any, fallback: str = "") -> str:
+    lines = [line.strip() for line in str(output or "").splitlines() if line.strip()]
+    return " | ".join(lines[-3:])[-SUMMARY_CHARS:] if lines else fallback
+
+
+def _delivery_head(pipeline: dict[str, Any]) -> str:
+    result = _git(pipeline["workspace"], "rev-parse", "HEAD")
+    if result.returncode == 0 and result.stdout.strip():
+        return result.stdout.strip()
+    return "workspace:" + str(Path(pipeline["workspace"]).resolve())
+
+
+def _delivery_candidate(pipeline: dict[str, Any]) -> str:
+    steps = [
+        {
+            "step": str(step["id"]),
+            "commit": str(step.get("commit") or ""),
+            "task": str(step.get("task_id") or ""),
+        }
+        for step in _topological_steps(list(pipeline.get("steps") or []))
+        if step.get("status") == "done"
+    ]
+    payload: dict[str, Any] = {
+        "isolation": str(pipeline.get("isolation") or "shared"),
+        "steps": steps,
+    }
+    if not any(item["commit"] for item in steps):
+        payload["head"] = _delivery_head(pipeline)
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return "candidate:" + hashlib.sha256(encoded).hexdigest()
+
+
+def _delivery_post_target(pipeline: dict[str, Any], candidate: str) -> str:
+    head = _delivery_head(pipeline)
+    if pipeline.get("isolation") == "shared":
+        # Shared writes need not move HEAD; include the attempt fingerprint so a
+        # revised candidate cannot reuse an older regression or publish receipt.
+        return head + "+" + candidate
+    return head
+
+
+def _delivery_key(pipeline: dict[str, Any], target: str) -> str:
+    digest = hashlib.sha256(
+        (str(pipeline["id"]) + "\0" + target).encode("utf-8")
+    ).hexdigest()[:16]
+    return f"tb-delivery-{pipeline['id']}-{digest}"
+
+
+def _delivery_state(pipeline: dict[str, Any]) -> dict[str, Any]:
+    receipt = pipeline.get("delivery_receipt")
+    if not isinstance(receipt, dict) or not isinstance(receipt.get("phases"), dict):
+        receipt = {
+            "status": "pending",
+            "idempotency_key": None,
+            "phases": {
+                phase: {
+                    "status": "pending", "exit_code": None, "summary": "",
+                    "attempts": 0, "skips": 0,
+                }
+                for phase in DELIVERY_PHASES
+            },
+        }
+        pipeline["delivery_receipt"] = receipt
+    return receipt
+
+
+def _save_delivery(pipeline: dict[str, Any], data_dir: Path, status: str) -> None:
+    receipt = _delivery_state(pipeline)
+    receipt["status"] = status
+    receipt["updated_at"] = now_iso()
+    pipeline["updated_at"] = receipt["updated_at"]
+    _save(pipeline, data_dir)
+
+
+def _delivery_skip(
+    pipeline: dict[str, Any], data_dir: Path, phase: str, target: str,
+    *, candidate: str | None = None, idempotency_key: str | None = None,
+) -> bool:
+    previous = _delivery_state(pipeline)["phases"].get(phase) or {}
+    if (
+        previous.get("status") != "passed"
+        or previous.get("target") != target
+        or (candidate is not None and previous.get("candidate") != candidate)
+        or (idempotency_key is not None and previous.get("idempotency_key") != idempotency_key)
+    ):
+        return False
+    record = dict(previous)
+    record["skips"] = int(previous.get("skips") or 0) + 1
+    record["skipped"] = True
+    record["skip_summary"] = "同目标已通过，本次重试跳过"
+    record["last_skipped_at"] = now_iso()
+    _delivery_state(pipeline)["phases"][phase] = record
+    _save_delivery(pipeline, data_dir, "running")
+    return True
+
+
+def _delivery_begin(
+    pipeline: dict[str, Any], data_dir: Path, phase: str, target: str,
+    *, candidate: str | None = None, idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    previous = _delivery_state(pipeline)["phases"].get(phase) or {}
+    record: dict[str, Any] = {
+        "status": "running",
+        "exit_code": None,
+        "summary": "",
+        "target": target,
+        "attempts": int(previous.get("attempts") or 0) + 1,
+        "skips": int(previous.get("skips") or 0),
+        "started_at": now_iso(),
+    }
+    if candidate is not None:
+        record["candidate"] = candidate
+    if idempotency_key is not None:
+        record["idempotency_key"] = idempotency_key
+    if previous.get("status") in {"running", "needs_check"}:
+        record["previous_status"] = previous.get("status")
+    _delivery_state(pipeline)["phases"][phase] = record
+    _save_delivery(pipeline, data_dir, "running")
+    return record
+
+
+def _delivery_finish(
+    pipeline: dict[str, Any], data_dir: Path, phase: str, record: dict[str, Any],
+    status: str, result: dict[str, Any], *, target: str | None = None,
+    summary: str | None = None,
+) -> dict[str, Any]:
+    output = str(result.get("output") or "")
+    if len(output) > GATE_OUTPUT_CHARS:
+        output = output[-GATE_OUTPUT_CHARS:]
+    record.update({
+        "status": status,
+        "exit_code": result.get("exit_code"),
+        "summary": summary if summary is not None else _delivery_summary(
+            output, "命令通过" if status == "passed" else "命令失败"
+        ),
+        "output": output,
+        "finished_at": now_iso(),
+    })
+    if target is not None:
+        record["target"] = target
+    for key in ("error_kind", "accept"):
+        if result.get(key) is not None:
+            record[key] = result[key]
+    _delivery_state(pipeline)["phases"][phase] = record
+    _save_delivery(pipeline, data_dir, "running" if status == "passed" else status)
+    return record
+
+
+def _delivery_fail(
+    pipeline: dict[str, Any], data_dir: Path, label: str, record: dict[str, Any]
+) -> None:
+    uncertain = record.get("status") == "needs_check"
+    summary = str(record.get("summary") or "未知错误")
+    error = f"Host 交付{label}{'待核对' if uncertain else '失败'}: {summary}"
+    note = "请人工核对后重试；回写继续使用原幂等键。" if uncertain else "请人工处理后再重试。"
+    pipeline["gate"] = _gate_record("failed", error + "\n" + note)
+    pipeline["status"] = "blocked"
+    pipeline["error"] = error
+    _save_delivery(pipeline, data_dir, "needs_check" if uncertain else "failed")
+
+
+def _delivery_pre_workspace(pipeline: dict[str, Any]) -> str:
+    if pipeline.get("isolation") == "shared_worktree" and isinstance(pipeline.get("worktree"), dict):
+        return str(pipeline["worktree"]["path"])
+    candidates = [
+        step["worktree"]["path"]
+        for step in pipeline.get("steps") or []
+        if step.get("status") == "done" and isinstance(step.get("worktree"), dict)
+    ]
+    # A single isolated branch is already a complete candidate. Multiple branches
+    # have no merged checkout yet, so pre-merge checks run as target preflight.
+    return str(candidates[0]) if len(candidates) == 1 else str(pipeline["workspace"])
+
+
+def _delivery_env(pipeline: dict[str, Any], phase: str, target: str) -> dict[str, str]:
+    return {
+        "TB_PIPELINE_ID": str(pipeline["id"]),
+        "TB_DELIVERY_PHASE": phase,
+        "TB_DELIVERY_TARGET": target,
+    }
+
+
+def _delivery_accept_receipt(result: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "status": result["status"],
+        "exit_code": result.get("exit_code"),
+        "summary": _delivery_summary(result.get("output"), "验收完成"),
+    }
+
+
+def _run_delivery_gate(
+    pipeline: dict[str, Any], data_dir: Path, delivery: dict[str, Any]
+) -> None:
+    """Run retryable Host delivery, persisting each transition before continuing."""
+    _delivery_state(pipeline)
+    pipeline["status"] = "running"
+    pipeline["error"] = None
+    candidate = _delivery_candidate(pipeline)
+
+    if not _delivery_skip(pipeline, data_dir, "pre_merge", candidate, candidate=candidate):
+        target = candidate
+        record = _delivery_begin(
+            pipeline, data_dir, "pre_merge", target, candidate=candidate
+        )
+        result = _execute_accept(
+            delivery["pre_merge"], pipeline,
+            workspace=_delivery_pre_workspace(pipeline),
+            extra_env=_delivery_env(pipeline, "pre_merge", target),
+        )
+        record = _delivery_finish(pipeline, data_dir, "pre_merge", record, result["status"], result)
+        if record["status"] != "passed":
+            _delivery_fail(pipeline, data_dir, "合并前校验", record)
+            return
+
+    head = _delivery_head(pipeline)
+    if not _delivery_skip(pipeline, data_dir, "merge", head, candidate=candidate):
+        record = _delivery_begin(pipeline, data_dir, "merge", head, candidate=candidate)
+        error = _finalize_worktrees(pipeline, data_dir)
+        head = _delivery_head(pipeline)
+        if error:
+            result = {"output": error, "exit_code": 1, "error_kind": "merge"}
+            record = _delivery_finish(
+                pipeline, data_dir, "merge", record, "failed", result,
+                target=head, summary=_delivery_summary(error, "内置 Git 合并失败"),
+            )
+            _delivery_fail(pipeline, data_dir, "内置 Git 合并", record)
+            return
+        merged_count = len((pipeline.get("merge") or {}).get("merged") or [])
+        record = _delivery_finish(
+            pipeline, data_dir, "merge", record, "passed",
+            {"output": "", "exit_code": 0}, target=head,
+            summary=f"内置 Git 合并通过（{merged_count} 项，HEAD {head[:12]}）",
+        )
+
+    head = _delivery_post_target(pipeline, candidate)
+    if not _delivery_skip(pipeline, data_dir, "post_merge", head, candidate=candidate):
+        record = _delivery_begin(pipeline, data_dir, "post_merge", head, candidate=candidate)
+        accept_receipt = None
+        accept = pipeline.get("accept")
+        if isinstance(accept, dict):
+            accepted = _execute_accept(accept, pipeline)
+            accept_receipt = _delivery_accept_receipt(accepted)
+            if accepted["status"] != "passed":
+                accepted["accept"] = accept_receipt
+                record = _delivery_finish(
+                    pipeline, data_dir, "post_merge", record, "failed", accepted,
+                    summary="现有 accept 失败: " + accept_receipt["summary"],
+                )
+                _delivery_fail(pipeline, data_dir, "合并后回归", record)
+                return
+        result = _execute_accept(
+            delivery["post_merge"], pipeline,
+            extra_env=_delivery_env(pipeline, "post_merge", head),
+        )
+        if accept_receipt is not None:
+            result["accept"] = accept_receipt
+        record = _delivery_finish(
+            pipeline, data_dir, "post_merge", record, result["status"], result
+        )
+        if record["status"] != "passed":
+            _delivery_fail(pipeline, data_dir, "合并后回归", record)
+            return
+
+    publish = delivery.get("publish")
+    if isinstance(publish, dict):
+        head = _delivery_head(pipeline)
+        key = _delivery_key(pipeline, head)
+        _delivery_state(pipeline)["idempotency_key"] = key
+        if not _delivery_skip(
+            pipeline, data_dir, "publish", head, idempotency_key=key
+        ):
+            record = _delivery_begin(
+                pipeline, data_dir, "publish", head, idempotency_key=key
+            )
+            env = _delivery_env(pipeline, "publish", head)
+            env["TB_DELIVERY_IDEMPOTENCY_KEY"] = key
+            result = _execute_accept(publish, pipeline, extra_env=env)
+            status = result["status"]
+            if status != "passed" and result.get("error_kind") in {"timeout", "exit"}:
+                # A publisher may have committed before a timeout or nonzero exit.
+                status = "needs_check"
+            if status == "needs_check":
+                result["output"] = str(result.get("output") or "") + "\n回写结果待核对"
+            record = _delivery_finish(
+                pipeline, data_dir, "publish", record, status, result,
+                summary=_delivery_summary(
+                    result.get("output"), "回写成功" if status == "passed" else "回写待核对"
+                ),
+            )
+            if record["status"] != "passed":
+                _delivery_fail(pipeline, data_dir, "回写", record)
+                return
+    else:
+        record = _delivery_state(pipeline)["phases"]["publish"]
+        record.update({
+            "status": "skipped", "summary": "未配置回写", "target": _delivery_head(pipeline),
+            "finished_at": now_iso(),
+        })
+        _save_delivery(pipeline, data_dir, "running")
+
+    phases = _delivery_state(pipeline)["phases"]
+    output = "Host 交付完成: " + "; ".join(
+        f"{phase}={phases[phase]['status']}" for phase in DELIVERY_PHASES
+    )
+    pipeline["gate"] = _gate_record("passed", output)
+    pipeline["status"] = "done"
+    pipeline["error"] = None
+    _save_delivery(pipeline, data_dir, "passed")
 
 
 def _extract_json(result: str, *, fields: list[str] | None = None) -> Any:
@@ -1301,7 +1668,55 @@ def _normalize_gate_accept(value: Any) -> dict[str, Any] | None:
     return {"type": "files", "paths": normalized}
 
 
-def _compile(doc: dict[str, Any], *, pipeline_id: str | None = None) -> dict[str, Any]:
+def _normalize_delivery_command(value: Any, phase: str) -> dict[str, Any]:
+    """One fixed argv command; runtime values are passed only through the environment."""
+    if not isinstance(value, dict) or value.get("type") != "command":
+        raise ValueError(f"delivery.{phase} 必须是 type=command 的验收命令")
+    argv = value.get("argv")
+    if (
+        not isinstance(argv, list)
+        or not 1 <= len(argv) <= MAX_DELIVERY_ARGV
+        or not all(
+            isinstance(item, str) and item.strip() and len(item) <= MAX_DELIVERY_ARG_CHARS
+            for item in argv
+        )
+    ):
+        raise ValueError(
+            f"delivery.{phase}.argv 必须是 1–{MAX_DELIVERY_ARGV} 个非空字符串"
+        )
+    timeout = value.get("timeout_seconds", 300)
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not 0 < timeout <= MAX_GATE_TIMEOUT
+    ):
+        raise ValueError(
+            f"delivery.{phase}.timeout_seconds 必须在 0–{MAX_GATE_TIMEOUT} 之间"
+        )
+    return {"type": "command", "argv": list(argv), "timeout_seconds": timeout}
+
+
+def _normalize_delivery(value: Any) -> dict[str, Any] | None:
+    """Validate the explicit Host-only delivery phases."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("delivery 必须是对象")
+    unknown = set(value) - {"pre_merge", "post_merge", "publish"}
+    if unknown:
+        raise ValueError("delivery 包含未知阶段: " + ", ".join(sorted(map(str, unknown))))
+    result = {
+        phase: _normalize_delivery_command(value.get(phase), phase)
+        for phase in ("pre_merge", "post_merge")
+    }
+    if value.get("publish") is not None:
+        result["publish"] = _normalize_delivery_command(value["publish"], "publish")
+    return result
+
+
+def _compile(
+    doc: dict[str, Any], *, pipeline_id: str | None = None, trusted: bool = True
+) -> dict[str, Any]:
     if not isinstance(doc, dict):
         raise ValueError("流水线文件必须是 JSON 对象")
     title = str(doc.get("title") or "").strip()
@@ -1338,6 +1753,9 @@ def _compile(doc: dict[str, Any], *, pipeline_id: str | None = None) -> dict[str
     assumptions = normalize_assumptions(doc.get("assumptions"))
     open_questions = normalize_open_questions(doc.get("open_questions"))
     accept = _normalize_gate_accept(doc.get("accept"))
+    if doc.get("delivery") is not None and not trusted:
+        raise ValueError("delivery 只能由可信的直接提交方声明")
+    delivery = _normalize_delivery(doc.get("delivery"))
     isolation = str(doc.get("isolation") or "shared")
     if isolation not in {"shared", "worktree", "shared_worktree"}:
         raise ValueError("流水线 isolation 只能是 shared、worktree 或 shared_worktree")
@@ -1366,7 +1784,7 @@ def _compile(doc: dict[str, Any], *, pipeline_id: str | None = None) -> dict[str
         ws = step.get("workspace")
         if isinstance(ws, str) and ws and ws not in all_workspaces:
             all_workspaces.append(ws)
-    return {
+    result = {
         "id": resolved_id,
         "title": title,
         "supplement_summary": normalize_supplement_summary(
@@ -1395,6 +1813,10 @@ def _compile(doc: dict[str, Any], *, pipeline_id: str | None = None) -> dict[str
         "updated_at": now,
         "steps": steps,
     }
+    if delivery is not None:
+        result["delivery"] = delivery
+        result["delivery_receipt"] = None
+    return result
 
 
 def _compile_step(item: Any, default_workspace: str | Path | None = None) -> dict[str, Any]:
@@ -1832,18 +2254,47 @@ def _merge_worktree_steps(pipeline: dict[str, Any]) -> tuple[list[dict[str, Any]
         result = _git(target, "merge", "--no-ff", branch, "-m", message)
         if result.returncode != 0:
             detail = (result.stderr or result.stdout).strip()
-            if _merge_in_progress(target):
-                files = _unmerged_paths(target)
-                _git(target, "merge", "--abort")
-                listed = "、".join(files) if files else "无法识别冲突文件"
-                return merged, f"合并冲突: {listed}"
-            return merged, f"步骤 {step['id']} 合并失败: {detail[-1000:]}"
+            return merged, _merge_failure(target, detail, f"步骤 {step['id']} ")
         merged.append({"step": step["id"], "branch": branch, "commit": commit})
     return merged, None
 
 
 def _merge_in_progress(target: Any) -> bool:
     return _git(target, "rev-parse", "--verify", "MERGE_HEAD").returncode == 0
+
+
+def _abort_merge(target: Any) -> str | None:
+    """Drop Git's in-progress merge state, returning an abort error if any."""
+    result = _git(target, "merge", "--abort")
+    if result.returncode == 0:
+        return None
+    detail = (result.stderr or result.stdout).strip()
+    return detail[-1000:] or f"git merge --abort 退出码 {result.returncode}"
+
+
+def _merge_failure(target: Any, detail: str, prefix: str) -> str:
+    """Classify a failed merge by Git's unmerged paths, not by MERGE_HEAD alone.
+
+    A failing commit hook leaves MERGE_HEAD behind with a cleanly merged index
+    and no unmerged paths.  That is a commit-stage failure: keep the hook's own
+    stderr instead of reporting it as an unidentified conflict.
+    """
+    detail = detail.strip()[-1000:]
+    in_progress = _merge_in_progress(target)
+    files = _unmerged_paths(target)
+    if files:
+        abort_error = _abort_merge(target) if in_progress else None
+        message = "合并冲突: " + "、".join(files)
+        if abort_error:
+            message += f"；回滚失败: {abort_error}"
+        return message
+    if not in_progress:
+        return f"{prefix}合并失败: {detail or 'Git 未返回错误信息'}"
+    abort_error = _abort_merge(target)
+    message = f"{prefix}合并失败（提交阶段）: {detail or 'Git 未返回错误信息'}"
+    if abort_error:
+        message += f"；回滚失败: {abort_error}"
+    return message
 
 
 def _unmerged_paths(target: Any) -> list[str]:
@@ -1877,12 +2328,8 @@ def _merge_shared_worktree(pipeline: dict[str, Any]) -> tuple[list[dict[str, Any
     except _WorktreeError as exc:
         return [], f"无法合并共享工作区: {exc}"
     if result.returncode != 0:
-        if _merge_in_progress(target):
-            files = _unmerged_paths(target)
-            _git(target, "merge", "--abort")
-            return [], "合并冲突: " + ("、".join(files) if files else "无法识别冲突文件")
         detail = (result.stderr or result.stdout).strip()
-        return [], f"共享工作区合并失败: {detail[-1000:]}"
+        return [], _merge_failure(target, detail, "共享工作区")
     return [{"step": "shared", "branch": branch, "commit": commit}], None
 
 

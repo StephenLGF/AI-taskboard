@@ -278,6 +278,57 @@ PYTHONPATH=. python3 orchestration/plugin_acceptance.py
 
 验收命令通过 `argv` 启动，不经过 shell；只运行可信流水线中的命令。它继承 Worker 环境，不构成权限边界。
 
+### 可重试的 Host 交付配置与回执
+
+可信的直接提交方可以在 `tb pipeline submit` 文档中显式加入 `delivery`。`pre_merge`（合并前校验）和 `post_merge`（合并后回归）必填，`publish`（回写）可选；三者都复用 `type=command` 的 `accept` 结构。`argv` 是 1–16 个非空字符串的定长数组，不经过 shell，Host 不追加参数；每项最长 4096 字符，`timeout_seconds` 缺省 300、最大 1800。内置 Git 合并沿用现有 Host 实现，每次 Git 调用有独立超时。
+
+```json
+{
+  "title": "验收后本地回写",
+  "workspace": "/path/to/repo",
+  "isolation": "shared_worktree",
+  "accept": {"type": "files", "paths": ["result.txt"]},
+  "delivery": {
+    "pre_merge": {
+      "type": "command",
+      "argv": ["python3", "-m", "unittest", "tests.test_candidate"],
+      "timeout_seconds": 300
+    },
+    "post_merge": {
+      "type": "command",
+      "argv": ["python3", "-m", "unittest", "discover", "-s", "tests"],
+      "timeout_seconds": 600
+    },
+    "publish": {
+      "type": "command",
+      "argv": ["python3", "/path/to/local-fake-publisher.py", "/tmp/publish-state.json"],
+      "timeout_seconds": 30
+    }
+  },
+  "steps": [{"id": "write", "title": "写结果", "prompt": "写 result.txt"}]
+}
+```
+
+执行顺序是 `pre_merge → 内置 Git merge → 原有 accept（如配置）→ post_merge → publish`。`shared_worktree` 的合并前命令在候选 worktree 中运行；单个 `worktree` 写分支也在该候选分支运行，多分支或 `shared` 模式则在主工作区做合并前检查。合并后命令与回写总在主工作区运行。只有回归成功才执行回写。`delivery` 只能来自直接提交 API/CLI；规划 proposal 和生成修订声明它会被拒绝，未配置 `delivery` 的旧流水线和 gate 行为不变。
+
+回写命令通过环境变量接收 `TB_DELIVERY_IDEMPOTENCY_KEY`，另可读取 `TB_PIPELINE_ID`、`TB_DELIVERY_PHASE`、`TB_DELIVERY_TARGET`。幂等键由 Pipeline ID 和合并后 HEAD 决定，同一目标的重试保持不变；publisher 应按键去重。阶段结果持久化在 `pipeline.delivery_receipt`：
+
+```json
+{
+  "status": "passed",
+  "idempotency_key": "tb-delivery-pl-example-0123456789abcdef",
+  "updated_at": "2026-12-12T00:00:00+00:00",
+  "phases": {
+    "pre_merge": {"status": "passed", "exit_code": 0, "summary": "pre_merge ok", "attempts": 1, "skips": 1},
+    "merge": {"status": "passed", "exit_code": 0, "summary": "内置 Git 合并通过（1 项）", "attempts": 1, "skips": 1},
+    "post_merge": {"status": "passed", "exit_code": 0, "summary": "post_merge ok", "attempts": 1, "skips": 1},
+    "publish": {"status": "passed", "exit_code": 0, "summary": "publisher replay", "attempts": 1, "skips": 1}
+  }
+}
+```
+
+各阶段还保存 `target`、`started_at` / `finished_at` 和有界 `output`；合并阶段另存 `candidate`，配置了原有 `accept` 时回归阶段保存其摘要。重试时，同候选/目标已通过的校验、合并和回归会跳过，`skips` 增加而 `attempts` 不变；目标变化则重新执行。未配置回写时 `publish.status=skipped`。回写非零退出或超时无法证明外部是否已完成，因此标为 `needs_check` 并显示“待核对”；再次重试仍以原幂等键调用 publisher，已成功键应由 publisher 直接返回成功。命令无法启动标为 `failed`。每个阶段转换都会落盘，进程中断留下 `running` 时也可按同一回执恢复核对。
+
 ### 规划器输出假设与待确认问题
 
 规划器提示词与 JSON 模板要求在每个计划头部显式输出补充信息摘要：

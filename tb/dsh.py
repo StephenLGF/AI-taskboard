@@ -42,6 +42,9 @@ class ExecutionResult:
     model: str | None = None
     usage: dict[str, int] | None = None
     diagnostics: list[str] = field(default_factory=list)
+    # First/final acceptance probes captured during automatic accept retries.
+    # Only verdicts and errors are stored here; context text never is.
+    acceptance_history: dict[str, Any] | None = None
 
     def metadata(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -55,6 +58,8 @@ class ExecutionResult:
             data["model"] = self.model
         if self.usage:
             data["usage"] = dict(self.usage)
+        if self.acceptance_history:
+            data["acceptance_history"] = dict(self.acceptance_history)
         if self.fallback_from or self.fallback_to:
             data["fallback_from"] = self.fallback_from
             data["fallback_to"] = self.fallback_to

@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 from tb.paths import (
     DATA_DIR,
@@ -459,26 +460,327 @@ def emit_task_event(
         pass
 
 
-def _compact_parent_context(task: dict[str, Any], data_dir: Path) -> str:
+MAX_PARENT_CONTEXT_CHARS = 400
+MAX_PARENT_ARTIFACT_CHARS = 160
+MAX_PARENT_ARTIFACT_REF_CHARS = 120
+MAX_PARENT_ITEMS = 6
+
+_PARENT_FIELD_ALIASES = {
+    "goal": "goal",
+    "scope": "boundaries",
+    "boundaries": "boundaries",
+    "decisions": "decisions",
+    "open": "open_questions",
+    "open_questions": "open_questions",
+    "artifacts": "artifacts",
+    "accepted_artifacts": "artifacts",
+    "artifact_refs": "artifacts",
+}
+_PARENT_LABELS = {
+    "goal": "Parent goal",
+    "boundaries": "Parent boundaries",
+    "decisions": "Parent decisions",
+    "open_questions": "Parent open questions",
+    "artifacts": "Parent accepted artifacts",
+}
+_PARENT_TEXT_FIELDS = ("goal", "boundaries", "decisions", "open_questions")
+_SENSITIVE_PARTS = {
+    ".git",
+    ".git-local",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".tb",
+    "agent-memory",
+}
+_SENSITIVE_NAMES = {
+    "credentials",
+    "credentials.json",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+    "id_rsa",
+    "secrets",
+    "secrets.json",
+    "secrets.yaml",
+    "secrets.yml",
+}
+_WINDOWS_ABSOLUTE = re.compile(r"^[A-Za-z]:[\\/]")
+_ABSOLUTE_PATH_IN_TEXT = re.compile(r"(?<![\w:/])/(?=[\w.~_-])|(?<!\w)~[/\\]|(?<!\w)[A-Za-z]:[\\/]")
+_SENSITIVE_PATH_IN_TEXT = re.compile(
+    r"(?i)(?:^|[\s/=(\[{])(?:\.git-local|\.git|\.ssh|\.aws|\.gnupg|\.tb|agent-memory|\.env)(?:[/\\\s]|$)"
+)
+_TRAVERSAL_IN_TEXT = re.compile(r"(?<!\w)\.\.[/\\]")
+_LINE_SUFFIX = re.compile(r":\d+(?:-\d+)?$")
+
+
+def parse_cli_parent_context(raw: str) -> str | dict[str, Any]:
+    """Accept a JSON object without changing arbitrary legacy string values."""
+    stripped = raw.strip()
+    if stripped.startswith("{"):
+        try:
+            value = json.loads(stripped)
+        except json.JSONDecodeError:
+            # A legacy summary is allowed to start with a brace. Callers that
+            # need strict JSON validation can use the MCP object schema.
+            return raw
+        if isinstance(value, dict):
+            return value
+    return raw
+
+
+def _compact_parent_value(value: Any, limit: int) -> tuple[str, bool]:
     from tb.guardrails import redact_text
 
-    def compact(value: Any, limit: int) -> str:
-        text = " ".join(redact_text(str(value or "")).split())
-        return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+    text = " ".join(redact_text(str(value or "")).split())
+    if len(text) <= limit:
+        return text, False
+    return text[: limit - 1].rstrip() + "…", True
 
-    lines = []
-    parent_id = task.get("parent_task_id")
-    if parent_id:
-        parent = find_task(parent_id, data_dir)
-        if parent and parent.get("workspace") == task.get("workspace"):
-            lines.append(f"Parent goal: {compact(parent.get('title'), 120)}")
-            excerpt = compact(parent.get("prompt"), 400)
-            if excerpt:
-                lines.append(f"Parent task brief: {excerpt}")
-    summary = compact(task.pop("parent_context", None), 400)
+
+def _same_workspace(left: Any, right: Any) -> bool:
+    if not left or not right:
+        return False
+    try:
+        return Path(str(left)).expanduser().resolve() == Path(str(right)).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return str(left) == str(right)
+
+
+def _automatic_parent_lines(
+    task: Mapping[str, Any], parent: Mapping[str, Any] | None
+) -> tuple[list[str], bool]:
+    if not parent or not _same_workspace(parent.get("workspace"), task.get("workspace")):
+        return [], False
+    lines: list[str] = []
+    truncated = False
+    title, clipped = _compact_parent_value(parent.get("title"), 120)
+    truncated |= clipped
+    if title:
+        lines.append(f"Parent goal: {title}")
+    excerpt, clipped = _compact_parent_value(parent.get("prompt"), 400)
+    truncated |= clipped
+    if excerpt:
+        lines.append(f"Parent task brief: {excerpt}")
+    return lines, truncated
+
+
+def _artifact_path_parts(reference: str) -> list[str]:
+    path = reference.split("::", 1)[0].split("#", 1)[0]
+    path = _LINE_SUFFIX.sub("", path)
+    return [part for part in path.split("/") if part]
+
+
+def _validate_parent_artifact(reference: str) -> None:
+    """Require a relative, visible, short reference rather than a local file."""
+    if not reference or len(reference) > MAX_PARENT_ARTIFACT_REF_CHARS:
+        raise ValueError(
+            f"parent_context 产物引用必须为 1–{MAX_PARENT_ARTIFACT_REF_CHARS} 字符"
+        )
+    if (
+        reference.startswith(("/", "~", "\\"))
+        or _WINDOWS_ABSOLUTE.match(reference)
+        or "://" in reference
+        or "\\" in reference
+        or any(ord(char) < 32 for char in reference)
+    ):
+        raise ValueError("parent_context 产物引用必须是工作区内的相对短引用，不能包含绝对路径或 URL")
+    raw_parts = [part for part in reference.split("::", 1)[0].split("#", 1)[0].split("/") if part]
+    if any(part in {".", ".."} for part in raw_parts):
+        raise ValueError("parent_context 产物引用不能包含路径穿越")
+    parts = _artifact_path_parts(reference)
+    lowered = [part.casefold() for part in parts]
+    if any(part in _SENSITIVE_PARTS for part in lowered):
+        raise ValueError("parent_context 产物引用不能指向敏感路径")
+    if any(
+        part in _SENSITIVE_NAMES
+        or part == ".env"
+        or part.startswith(".env.")
+        or part.endswith((".pem", ".key", ".p12", ".pfx"))
+        for part in lowered
+    ):
+        raise ValueError("parent_context 产物引用不能指向凭据或敏感文件")
+
+
+def _validate_parent_summary_text(text: str) -> None:
+    if (
+        _ABSOLUTE_PATH_IN_TEXT.search(text)
+        or _SENSITIVE_PATH_IN_TEXT.search(text)
+        or _TRAVERSAL_IN_TEXT.search(text)
+    ):
+        raise ValueError("结构化 parent_context 只能使用相对短引用，不能包含绝对路径或敏感路径")
+
+
+def _parent_string_list(value: Any, *, field: str) -> tuple[list[str], bool]:
+    values = value if isinstance(value, list) else [value]
+    if not values or any(not isinstance(item, str) for item in values):
+        raise ValueError(f"parent_context.{field} 必须是字符串或字符串数组")
+    truncated = len(values) > MAX_PARENT_ITEMS
+    result: list[str] = []
+    for item in values[:MAX_PARENT_ITEMS]:
+        compact, clipped = _compact_parent_value(item, MAX_PARENT_CONTEXT_CHARS)
+        truncated |= clipped
+        if compact:
+            result.append(compact)
+    return result, truncated
+
+
+def _normalize_structured_parent(raw: Mapping[str, Any]) -> tuple[dict[str, list[str]], bool]:
+    normalized: dict[str, list[str]] = {}
+    truncated = False
+    for supplied_key, value in raw.items():
+        if not isinstance(supplied_key, str) or supplied_key not in _PARENT_FIELD_ALIASES:
+            raise ValueError(f"parent_context 不支持字段: {supplied_key}")
+        key = _PARENT_FIELD_ALIASES[supplied_key]
+        if key in normalized:
+            raise ValueError(f"parent_context 字段重复: {key}")
+        if key == "goal" and isinstance(value, list):
+            raise ValueError("parent_context.goal 必须是字符串")
+        items, clipped = _parent_string_list(value, field=supplied_key)
+        truncated |= clipped
+        if key == "artifacts":
+            for item in items:
+                _validate_parent_artifact(item)
+        else:
+            for item in items:
+                _validate_parent_summary_text(item)
+        if items:
+            normalized[key] = items
+    if not normalized:
+        raise ValueError("结构化 parent_context 至少需要一个非空摘要字段")
+    return normalized, truncated
+
+
+def _fit_parent_references(references: list[str]) -> tuple[list[str], str, bool]:
+    selected: list[str] = []
+    truncated = False
+    for reference in references:
+        candidate = "; ".join([*selected, reference])
+        if len(candidate) > MAX_PARENT_ARTIFACT_CHARS:
+            truncated = True
+            break
+        selected.append(reference)
+    if len(selected) < len(references):
+        truncated = True
+    content = "; ".join(selected)
+    if truncated:
+        suffix = "…"
+        candidate = content + ("; " if content else "") + suffix
+        while selected and len(candidate) > MAX_PARENT_ARTIFACT_CHARS:
+            selected.pop()
+            content = "; ".join(selected)
+            candidate = content + ("; " if content else "") + suffix
+        content = candidate
+    return selected, content, truncated
+
+
+def _allocate_parent_lengths(values: list[str], budget: int) -> list[int]:
+    """Fairly share a character budget while retaining every supplied field."""
+    allocation = [0] * len(values)
+    active = list(range(len(values)))
+    remaining = budget
+    while active:
+        share = remaining // len(active)
+        short = [index for index in active if len(values[index]) <= share]
+        if short:
+            for index in short:
+                allocation[index] = len(values[index])
+                remaining -= len(values[index])
+            active = [index for index in active if index not in short]
+            continue
+        for index in active:
+            allocation[index] = share
+        for index in active[: remaining - share * len(active)]:
+            allocation[index] += 1
+        break
+    return allocation
+
+
+def _clip_parent_value(value: str, limit: int) -> tuple[str, bool]:
+    if len(value) <= limit:
+        return value, False
+    if limit <= 0:
+        return "", True
+    if limit == 1:
+        return "…", True
+    return value[: limit - 1].rstrip() + "…", True
+
+
+def _render_structured_parent(raw: Mapping[str, Any]) -> tuple[str, bool, list[str]]:
+    normalized, truncated = _normalize_structured_parent(raw)
+    selected_refs: list[str] = []
+    artifact_content = ""
+    if normalized.get("artifacts"):
+        selected_refs, artifact_content, clipped = _fit_parent_references(normalized["artifacts"])
+        truncated |= clipped
+
+    text_keys = [key for key in _PARENT_TEXT_FIELDS if normalized.get(key)]
+    text_values = ["; ".join(normalized[key]) for key in text_keys]
+    line_count = len(text_keys) + (1 if artifact_content else 0)
+    fixed = sum(len(_PARENT_LABELS[key]) + 2 for key in text_keys)
+    if artifact_content:
+        fixed += len(_PARENT_LABELS["artifacts"]) + 2 + len(artifact_content)
+    fixed += max(0, line_count - 1)
+    budget = max(0, MAX_PARENT_CONTEXT_CHARS - fixed)
+    allocations = _allocate_parent_lengths(text_values, budget)
+
+    lines: list[str] = []
+    for key, value, allocation in zip(text_keys, text_values, allocations):
+        content, clipped = _clip_parent_value(value, allocation)
+        truncated |= clipped
+        if content:
+            lines.append(f"{_PARENT_LABELS[key]}: {content}")
+    if artifact_content:
+        lines.append(f"{_PARENT_LABELS['artifacts']}: {artifact_content}")
+    return "\n".join(lines), truncated, selected_refs
+
+
+def _build_parent_context(task: dict[str, Any], parent: Mapping[str, Any] | None) -> str:
+    """Render and account for the exact parent context persisted on ``task``.
+
+    A structured caller brief takes precedence over automatic parent excerpts.
+    Legacy strings retain their original combined representation. Automatic
+    excerpts are strictly same-workspace; explicit briefs never cause TB to
+    read the other workspace.
+    """
+    raw = task.pop("parent_context", None)
+    task.pop("parent_context_source", None)
+    task.pop("parent_context_injected_chars", None)
+    task.pop("parent_context_truncated", None)
+    task.pop("parent_context_artifacts", None)
+
+    if isinstance(raw, Mapping):
+        rendered, truncated, references = _render_structured_parent(raw)
+        task["parent_context_source"] = "caller_structured"
+        task["parent_context_injected_chars"] = len(rendered)
+        task["parent_context_truncated"] = truncated
+        if references:
+            task["parent_context_artifacts"] = references
+        return rendered
+
+    automatic, auto_truncated = _automatic_parent_lines(task, parent)
+    summary, legacy_truncated = _compact_parent_value(raw, MAX_PARENT_CONTEXT_CHARS)
+    lines = list(automatic)
     if summary:
         lines.append(f"Delegator summary: {summary}")
+    if not lines:
+        return ""
+    if automatic and summary:
+        source = "parent_task_auto+caller_string"
+    elif automatic:
+        source = "parent_task_auto"
+    else:
+        source = "caller_string"
+    task["parent_context_source"] = source
+    task["parent_context_injected_chars"] = len("\n".join(lines))
+    task["parent_context_truncated"] = auto_truncated or legacy_truncated
     return "\n".join(lines)
+
+
+def _compact_parent_context(task: dict[str, Any], data_dir: Path) -> str:
+    parent_id = task.get("parent_task_id")
+    parent = find_task(parent_id, data_dir) if parent_id else None
+    return _build_parent_context(task, parent)
 
 
 def create_task(
@@ -516,9 +818,20 @@ def create_task(
     parent_context = _compact_parent_context(task, data_dir)
     if parent_context:
         task["parent_context"] = parent_context
+    _record_context_metrics(task)
     write_task_file(task_path(task["id"], "pending", data_dir), task)
     emit_task_event(data_dir, "created", task)
     return task
+
+
+def _record_context_metrics(task: dict[str, Any]) -> None:
+    """Attach the text-free metric block; task writes must not fail on it."""
+    try:
+        from tb.context_metrics import attach_context_metrics
+
+        attach_context_metrics(task)
+    except Exception:
+        task.pop("context_metrics", None)
 
 
 def _move_task(task: dict[str, Any], new_status: str, data_dir: Path) -> dict[str, Any]:
@@ -531,6 +844,9 @@ def _move_task(task: dict[str, Any], new_status: str, data_dir: Path) -> dict[st
     task.pop("queue", None)
     if task.get("tier") not in TIERS:
         raise ValueError(f"task {task.get('id')} has no valid tier")
+    # Metrics are a derived, text-free block: recompute on every state move so
+    # legacy records gain the full schema and new verdicts replace stale ones.
+    _record_context_metrics(task)
     new_path = task_path(task["id"], new_status, data_dir)
     write_task_file(new_path, task)
     if old_path is not None and old_path.exists() and old_path.resolve() != new_path.resolve():
